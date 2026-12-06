@@ -51,10 +51,12 @@
 #include "base/clock.h"
 #include "base/util.h"
 #include "composer/composer.h"
+#include "composer/english_input_exceptions.h"
 #include "composer/key_event_util.h"
 #include "composer/table.h"
 #include "engine/engine_converter_interface.h"
 #include "engine/engine_interface.h"
+#include "engine/pinned_candidate_store.h"
 #include "protocol/commands.pb.h"
 #include "protocol/config.pb.h"
 #include "session/ime_context.h"
@@ -355,6 +357,31 @@ bool HasExplicitPostalCodeToken(absl::string_view key) {
     }
   }
   return false;
+}
+
+// A CANDIDATE_ONLY English surface is an explicit choice, even if an
+// asynchronous Zenz reply or automatically reused Zenz feedback proposes it.
+// Unlike the former guard, this does not prevent Japanese live conversion.
+bool IsCandidateOnlyAutomaticEnglishValue(
+    const ImeContext& context, absl::string_view automatic_value) {
+  const config::Config& config = context.GetConfig();
+  const composer::Composer& composer = context.composer();
+  if (!config.enable_english_input_exceptions() ||
+      config.preedit_method() != config::Config::ROMAN ||
+      context.GetRequest().special_romanji_table() !=
+          commands::Request::DEFAULT_TABLE ||
+      composer.GetInputMode() != transliteration::HIRAGANA ||
+      composer.suppress_language_aware_raw_input() ||
+      composer.GetInputFieldType() == commands::Context::PASSWORD ||
+      composer.GetCursor() != composer.GetLength()) {
+    return false;
+  }
+  const auto* rule = composer::EnglishInputExceptions::Find(
+      config, composer.GetRawString());
+  return rule != nullptr &&
+         rule->behavior() ==
+             composer::EnglishInputExceptions::Entry::CANDIDATE_ONLY &&
+         rule->preferred() == automatic_value;
 }
 
 bool ShouldSkipLiveConversionForCompositionKey(
@@ -854,12 +881,72 @@ std::vector<absl::string_view> GetUtf8SuffixesForUserDictionaryLookup(
   return suffixes;
 }
 
+// A lookup hit is not a selected path. For non-ASCII entries without path
+// evidence, only accept an explicit registration aligned to a visible segment.
+// A literal shared suffix (e.g. a particle) may follow the registered word.
+// Do not infer a reading/surface alignment from unrelated substring matches.
+std::optional<size_t> FindAlignedExplicitUserDictionaryValueOffset(
+    const std::vector<ZenzBaselineSegment>& baseline, size_t key_offset,
+    absl::string_view key, absl::string_view value) {
+  size_t segment_offset = 0;
+  size_t value_offset = 0;
+  for (const ZenzBaselineSegment& segment : baseline) {
+    if (segment_offset == key_offset &&
+        absl::StartsWith(segment.key, key) &&
+        absl::StartsWith(segment.value, value) &&
+        absl::string_view(segment.key).substr(key.size()) ==
+            absl::string_view(segment.value).substr(value.size())) {
+      return value_offset;
+    }
+    segment_offset += segment.key.size();
+    value_offset += segment.value.size();
+  }
+  return std::nullopt;
+}
+
+// A position identifies an occurrence, not every identical spelling in the
+// baseline. Deduplicate independent evidence for the same occurrence only.
+void AddPositionedUserDictionaryProtectedSpan(
+    absl::string_view key, absl::string_view value, size_t key_offset,
+    size_t value_offset, std::vector<ProtectedConversionSpan>* protected_spans) {
+  for (const ProtectedConversionSpan& existing : *protected_spans) {
+    if (existing.tier == ProtectedConversionSpan::Tier::kUserPreferred &&
+        existing.source_value_offset == value_offset &&
+        existing.value == value) {
+      return;
+    }
+  }
+  ProtectedConversionSpan span;
+  span.key = std::string(key);
+  span.value = std::string(value);
+  span.tier = ProtectedConversionSpan::Tier::kUserPreferred;
+  span.required_occurrences = 1;
+  span.source_key_offset = key_offset;
+  span.source_value_offset = value_offset;
+  protected_spans->push_back(std::move(span));
+}
+
 void AddDirectUserDictionaryEntryProtectedSpans(
     const engine::EngineConverterInterface& converter,
-    absl::string_view live_key, absl::string_view mozc_value,
+    const commands::Output& output, absl::string_view live_key,
+    absl::string_view mozc_value,
     std::vector<ProtectedConversionSpan>* protected_spans) {
   if (protected_spans == nullptr || live_key.empty() || mozc_value.empty()) {
     return;
+  }
+
+  std::vector<ZenzBaselineSegment> baseline;
+  if (output.has_preedit()) {
+    baseline = BuildZenzBaselineSegmentsFromPreedit(output.preedit());
+    std::string baseline_key;
+    std::string baseline_value;
+    for (const ZenzBaselineSegment& segment : baseline) {
+      baseline_key.append(segment.key);
+      baseline_value.append(segment.value);
+    }
+    if (baseline_key != live_key || baseline_value != mozc_value) {
+      baseline.clear();
+    }
   }
 
   for (const absl::string_view suffix :
@@ -869,11 +956,25 @@ void AddDirectUserDictionaryEntryProtectedSpans(
     for (const UserDictionaryLookupResult& entry : entries) {
       const absl::string_view entry_key(entry.key);
       const absl::string_view entry_value(entry.value);
-      if (!IsSafeDirectUserDictionaryProtectedEntry(entry_key, entry_value)) {
+      if (!IsSafeDirectUserDictionaryProtectedEntry(entry_key, entry_value) ||
+          !absl::StartsWith(suffix, entry_key)) {
         continue;
       }
-      if (!absl::StartsWith(suffix, entry_key) ||
-          !absl::StrContains(mozc_value, entry_value)) {
+
+      // Retain the previous ASCII/mixed/numeric lookup protection. This
+      // change only replaces the unsupported Japanese lexical inference.
+      if (ExtractAsciiIdentitySurfaces(entry_value).empty()) {
+        if (!entry.is_explicit_registration) {
+          continue;
+        }
+        const size_t key_offset = live_key.size() - suffix.size();
+        const auto value_offset = FindAlignedExplicitUserDictionaryValueOffset(
+            baseline, key_offset, entry_key, entry_value);
+        if (value_offset.has_value()) {
+          AddPositionedUserDictionaryProtectedSpan(
+              entry_key, entry_value, key_offset, *value_offset,
+              protected_spans);
+        }
         continue;
       }
 
@@ -881,6 +982,29 @@ void AddDirectUserDictionaryEntryProtectedSpans(
           entry_key, entry_value, ProtectedConversionSpan::Tier::kUserPreferred,
           false, mozc_value, protected_spans);
     }
+  }
+}
+
+void AddSelectedUserDictionaryProtectedSpans(
+    const engine::EngineConverterInterface& converter,
+    absl::string_view live_key, absl::string_view mozc_value,
+    std::vector<ProtectedConversionSpan>* protected_spans) {
+  std::vector<converter::UserDictionarySpan> selected;
+  if (!converter.GetSelectedUserDictionarySpans(&selected)) {
+    return;
+  }
+  for (const converter::UserDictionarySpan& span : selected) {
+    if (span.key.empty() || span.value.empty() ||
+        span.key_offset > live_key.size() ||
+        span.value_offset > mozc_value.size() ||
+        live_key.substr(span.key_offset, span.key.size()) != span.key ||
+        mozc_value.substr(span.value_offset, span.value.size()) != span.value ||
+        !ExtractAsciiIdentitySurfaces(span.value).empty()) {
+      continue;
+    }
+    AddPositionedUserDictionaryProtectedSpan(
+        span.key, span.value, span.key_offset, span.value_offset,
+        protected_spans);
   }
 }
 
@@ -951,10 +1075,9 @@ std::vector<ProtectedConversionSpan> BuildZenzProtectedConversionSpans(
         continue;
       }
 
-      AddOrUpdateProtectedSpan(
-          protected_key, candidate.value(),
-          ProtectedConversionSpan::Tier::kUserPreferred, false, mozc_value,
-          &protected_spans);
+      // A candidate-level attribute does not identify a lexical range.
+      // Non-ASCII lexical protection is collected from selected nodes or
+      // independently aligned explicit registrations below.
     }
   }
 
@@ -963,8 +1086,10 @@ std::vector<ProtectedConversionSpan> BuildZenzProtectedConversionSpans(
                                      &protected_spans);
   }
 
-  AddDirectUserDictionaryEntryProtectedSpans(converter, live_key, mozc_value,
-                                             &protected_spans);
+  AddSelectedUserDictionaryProtectedSpans(converter, live_key, mozc_value,
+                                           &protected_spans);
+  AddDirectUserDictionaryEntryProtectedSpans(converter, output, live_key,
+                                             mozc_value, &protected_spans);
 
   // Extend the existing output-side, non-placeholder guard to normal-Mozc
   // system proper nouns, including embedded names in longer conversion paths.
@@ -975,6 +1100,10 @@ std::vector<ProtectedConversionSpan> BuildZenzProtectedConversionSpans(
       converter.GetSelectedProperNounSpans(&selected_names);
   if (has_selected_names) {
     for (const converter::ProperNounSpan& name : selected_names) {
+      if (!kProtectSystemGeographicNames && name.is_geographic_name &&
+          !name.verified_personal_full_name) {
+        continue;
+      }
       // Token boundaries differ between one-node and multi-node place names.
       // Use the full selected reading + surface for reviewed ambiguities.
       const bool protect_reading = ShouldProtectSelectedSystemProperNoun(
@@ -1573,35 +1702,6 @@ bool IsPlainBackspaceKey(const commands::KeyEvent& key) {
          key.modifier_keys_size() == 0;
 }
 
-bool IsPendingZenzFeedbackDiscardKey(const commands::KeyEvent& key) {
-  if (!key.has_special_key()) {
-    return false;
-  }
-
-  switch (key.special_key()) {
-    case commands::KeyEvent::BACKSPACE:
-    case commands::KeyEvent::ESCAPE:
-      return true;
-    default:
-      return false;
-  }
-}
-
-bool IsPendingDirectCommitLearningDiscardKey(
-    const commands::KeyEvent& key) {
-  if (!key.has_special_key()) {
-    return false;
-  }
-
-  switch (key.special_key()) {
-    case commands::KeyEvent::BACKSPACE:
-    case commands::KeyEvent::ESCAPE:
-      return true;
-    default:
-      return false;
-  }
-}
-
 bool ShouldCommitLiveConversionBeforeShiftAsciiInput(
     const config::Config& config,
     const composer::Composer& composer,
@@ -2167,6 +2267,12 @@ bool Session::SendCommand(commands::Command* command) {
     case commands::SessionCommand::HIGHLIGHT_CANDIDATE:
       result = HighlightCandidate(command);
       break;
+    case commands::SessionCommand::PIN_CANDIDATE:
+      result = UpdatePinnedCandidate(command, true);
+      break;
+    case commands::SessionCommand::UNPIN_CANDIDATE:
+      result = UpdatePinnedCandidate(command, false);
+      break;
     case commands::SessionCommand::GET_STATUS:
       result = GetStatus(command);
       break;
@@ -2277,6 +2383,31 @@ bool Session::TestSendKey(commands::Command* command) {
 
   const commands::KeyEvent& key = command->input().key();
 
+  // TEST_SEND_KEY is a *probe* (notably on Windows TSF).  In particular,
+  // EchoBack(), EchoBackAndClearUndoContext(), Revert(), and DoNothing() can
+  // reset the converter or modify reversible learning.  Never call them here.
+  // Only the matching SEND_KEY is allowed to perform those operations.
+  const auto pass_through = [&]() {
+    command->mutable_output()->set_consumed(false);
+    OutputKey(command);
+    return true;
+  };
+  const auto consume = [&]() {
+    command->mutable_output()->set_consumed(true);
+    OutputMode(command);
+    // Preserve the existing TEST_SEND_KEY presentation contract (preedit and
+    // candidate window) without consuming converter output.  PopOutput() is
+    // intentionally avoided here: it clears converter result/command state.
+    // FillOutput() is const and only populates the response protobuf.
+    if (context_->state() == ImeContext::COMPOSITION ||
+        context_->state() == ImeContext::CONVERSION) {
+      context_->converter().FillOutput(context_->composer(),
+                                       command->mutable_output());
+      MaybeUpdateCandidateActionFooter(command->mutable_output());
+    }
+    return true;
+  };
+
   // To support indirect IME on/off by using KeyEvent::activated, use effective
   // state instead of directly using context_->state().
   const ImeContext::State state =
@@ -2289,9 +2420,9 @@ bool Session::TestSendKey(commands::Command* command) {
     keymap::DirectInputState::Commands key_command;
     if (!keymap->GetCommandDirect(key, &key_command) ||
         key_command == keymap::DirectInputState::NONE) {
-      return EchoBack(command);
+      return pass_through();
     }
-    return DoNothing(command);
+    return consume();
   }
 
   // Precomposition
@@ -2302,31 +2433,14 @@ bool Session::TestSendKey(commands::Command* command) {
     const bool result =
         is_suggestion ? keymap->GetCommandZeroQuerySuggestion(key, &key_command)
                       : keymap->GetCommandPrecomposition(key, &key_command);
-    if (!result || key_command == keymap::PrecompositionState::NONE) {
-      if (HasUndoContext() && IsCancelKeyForCompositionOrConversion(key)) {
-        return Revert(command);
-      }
-
-      if ((pending_direct_commit_learning_.pending ||
-           pending_zenz_feedback_.pending) &&
-          IsCancelKeyForCompositionOrConversion(key)) {
-        // A direct-commit punctuation/symbol or accepted Zenz result may have
-        // already sent text to the application without creating Mozc's undo
-        // context. A cancel-like key such as Ctrl+Z should still cancel all
-        // pending learning/feedback, while the key itself is echoed back so
-        // that the application can undo the visible text.
-        DiscardPendingDirectCommitLearning(
-            "precomposition_cancel_key_after_direct_commit_learning");
-        DiscardPendingZenzFeedback(
-            "precomposition_cancel_key_after_pending_zenz_feedback");
-        return EchoBackAndClearUndoContext(command);
-      }
-
-      // Clear undo context just in case. b/5529702.
-      // Note that the undo context will not be cleared in
-      // EchoBackAndClearUndoContext if the key event consists of modifier keys
-      // only.
-      return EchoBackAndClearUndoContext(command);
+    if (!result) {
+      // Whether the unbound key represents a cross-state Cancel fallback is
+      // irrelevant to this probe: every such action passes through.  The
+      // matching SendKey() alone decides whether to cancel pending learning.
+      return pass_through();
+    }
+    if (key_command == keymap::PrecompositionState::NONE) {
+      return pass_through();
     }
     // If the input_style is DIRECT_INPUT, KeyEvent is not consumed
     // and done echo back.  It works only when key_string is equal to
@@ -2334,7 +2448,7 @@ bool Session::TestSendKey(commands::Command* command) {
     // used for rather than numpad characters.
     if (key_command == keymap::PrecompositionState::INSERT_CHARACTER &&
         key.input_style() == commands::KeyEvent::DIRECT_INPUT) {
-      return EchoBack(command);
+      return pass_through();
     }
 
     // TODO(komatsu): This is a hack to work around the problem with
@@ -2342,46 +2456,51 @@ bool Session::TestSendKey(commands::Command* command) {
     switch (key_command) {
       case keymap::PrecompositionState::INSERT_SPACE:
         if (!IsFullWidthInsertSpace(command->input()) && IsPureSpaceKey(key)) {
-          return EchoBackAndClearUndoContext(command);
+          return pass_through();
         }
-        return DoNothing(command);
+        return consume();
       case keymap::PrecompositionState::RECONVERT_SELECTION_OR_INSERT_SPACE:
         // TestSendKey reserves Space so the TSF client can inspect selection.
         // SendKey then prepares an explicit Space fallback that the client
         // applies only when reconversion is unavailable.
-        return DoNothing(command);
+        return consume();
       case keymap::PrecompositionState::INSERT_ALTERNATE_SPACE:
         if (IsFullWidthInsertSpace(command->input()) && IsPureSpaceKey(key)) {
-          return EchoBackAndClearUndoContext(command);
+          return pass_through();
         }
-        return DoNothing(command);
+        return consume();
       case keymap::PrecompositionState::INSERT_HALF_SPACE:
         if (IsPureSpaceKey(key)) {
-          return EchoBackAndClearUndoContext(command);
+          return pass_through();
         }
-        return DoNothing(command);
+        return consume();
       case keymap::PrecompositionState::INSERT_FULL_SPACE:
-        return DoNothing(command);
+        return consume();
       default:
         // Do nothing.
         break;
     }
 
     if (key_command == keymap::PrecompositionState::REVERT) {
-      return Revert(command);
+      return pass_through();
+    }
+    // CancelLastLearning, like other bound commands, is merely reserved here.
+    // Its learning rollback is performed only by SendKey().
+    if (key_command == keymap::PrecompositionState::CANCEL_LAST_LEARNING) {
+      return consume();
     }
 
     // If undo context is empty, echoes back the key event so that it can be
     // handled by the application. b/5553298
     if (key_command == keymap::PrecompositionState::UNDO && !HasUndoContext()) {
-      return EchoBack(command);
+      return pass_through();
     }
 
-    return DoNothing(command);
+    return consume();
   }
 
   // Do nothing.
-  return DoNothing(command);
+  return consume();
 }
 
 bool Session::SendKey(commands::Command* command) {
@@ -2742,6 +2861,8 @@ bool Session::ExecutePrecompositionCommand(
       return ToggleAlphanumericMode(command);
     case keymap::PrecompositionState::REVERT:
       return Revert(command);
+    case keymap::PrecompositionState::CANCEL_LAST_LEARNING:
+      return CancelLastLearning(command);
     case keymap::PrecompositionState::UNDO:
       return RequestUndo(command);
     case keymap::PrecompositionState::IME_OFF:
@@ -2779,10 +2900,8 @@ bool Session::ExecutePrecompositionCommand(
       return PredictAndConvert(command);
 
     case keymap::PrecompositionState::NONE:
-      if (HasUndoContext() &&
-          IsCancelKeyForCompositionOrConversion(command->input().key())) {
-        return Revert(command);
-      }
+      // The caller already resolved an explicit precomposition binding.
+      // Do not reinterpret its physical key as a different state's Cancel.
       return EchoBackAndClearUndoContext(command);
     case keymap::PrecompositionState::RECONVERT:
       return RequestConvertReverse(command);
@@ -2971,6 +3090,9 @@ bool Session::ExecuteConversionCommand(
 
     case keymap::ConversionState::COMMIT:
       return Commit(command);
+
+    case keymap::ConversionState::COMMIT_FIRST_SUGGESTION:
+      return CommitFirstSuggestion(command);
 
     case keymap::ConversionState::COMMIT_SEGMENT:
       return CommitSegment(command);
@@ -3229,6 +3351,28 @@ bool Session::SendKeyConversionState(commands::Command* command) {
                                                   &command_sequence);
   }
 
+  // Resolve keys against the visible interaction target, not merely the
+  // underlying CONVERSION state.  A specialized LiveConversion/ZenzConversion
+  // rule still wins; a passive Suggestion action overrides the ordinary
+  // Conversion fallback while that suggestion is visible.
+  //
+  // Only single-step, suggestion-specific actions cross this state boundary.
+  // Other keys (including Space and Backspace), and custom multi-step macros,
+  // keep their ordinary conversion semantics.
+  if (live_keymap_active && !is_prediction && !specialized_override &&
+      IsPassiveLiveSuggestionCandidateWindow(
+          live_conversion_suggestion_candidate_window_)) {
+    keymap::CommandSequence suggestion_sequence;
+    if (keymap->GetCommandSequenceExplicitSuggestion(
+            command->input().key(), &suggestion_sequence) &&
+        suggestion_sequence.size() == 1 &&
+        (suggestion_sequence.front() == "CommitFirstSuggestion" ||
+         suggestion_sequence.front() == "PredictAndConvert")) {
+      command_sequence = std::move(suggestion_sequence);
+      result = true;
+    }
+  }
+
   if (!result || command_sequence.empty()) {
     return DoNothing(command);
   }
@@ -3428,6 +3572,13 @@ bool Session::SendKeyConversionState(commands::Command* command) {
       return ExecuteCommandSequence(command_sequence, command);
     }
 
+    // Commit the exact passive suggestion snapshot before the generic
+    // promotion clears live provenance.  The snapshot commit also preserves
+    // ordinary suggestion learning and Undo semantics.
+    if (key_command == keymap::ConversionState::COMMIT_FIRST_SUGGESTION) {
+      return ExecuteCommandSequence(command_sequence, command);
+    }
+
     // A prediction key such as Tab should focus prediction candidates even while
     // live conversion is active.  Do this before the generic live-conversion
     // promotion below, otherwise PredictAndConvert() would see an ordinary
@@ -3607,25 +3758,13 @@ bool Session::EchoBackAndClearUndoContext(commands::Command* command) {
   //                We need to check it outside of this function.
   const commands::KeyEvent& key_event = command->input().key();
 
-  if (IsPendingDirectCommitLearningDiscardKey(key_event)) {
-    DiscardPendingDirectCommitLearning(
-        "echo_back_discard_key_after_direct_commit");
-  }
-
-  if (IsPendingZenzFeedbackDiscardKey(key_event)) {
-    DiscardPendingZenzFeedback("echo_back_discard_key");
-  } else if (!IsPureModifierKeyEvent(key_event) &&
-             !IsCancelKeyForCompositionOrConversion(key_event)) {
-    // A finalized kCompareFinalCommit may be waiting for one more normal
-    // action before it is persisted so that an immediate Undo/Backspace can
-    // still neutralize the observation.  A pass-through key such as the
-    // second Enter in a search box is that normal action.  Confirm before the
-    // key is echoed to the application; otherwise navigation can destroy the
-    // session while the comparison is still only in memory.
-    ConfirmPendingZenzFeedback();
-  }
-
+  // Learning cancellation is decided by the executed keymap command (Revert,
+  // Undo, or CancelLastLearning), not the physical Backspace/Escape key.
+  // Pass-through keys end the short reversible window. Cancel-like fallbacks
+  // are handled before reaching this method in SendKeyPrecompositionState().
   if (!IsPureModifierKeyEvent(key_event)) {
+    ConfirmPendingDirectCommitLearning("echo_back_after_direct_commit");
+    ConfirmPendingZenzFeedback();
     ClearUndoContext();
   }
 
@@ -3650,6 +3789,26 @@ bool Session::DoNothing(commands::Command* command) {
   return true;
 }
 
+bool Session::CancelLastLearning(commands::Command* command) {
+  if (context_->state() != ImeContext::PRECOMPOSITION) {
+    return DoNothing(command);
+  }
+
+  // Bypass the retention preference only for this explicit command.  Preserve
+  // the Undo snapshot so the user may still restore the text independently.
+  DiscardPendingDirectCommitLearning("explicit_cancel_last_learning", true);
+  DiscardPendingZenzFeedback("explicit_cancel_last_learning", true);
+  if (ShouldRevertConverterOnUndo()) {
+    context_->mutable_converter()->Revert();
+    // A subsequent text Undo must not revert the same learning a second time.
+    undo_contexts_.back().revert_converter_on_undo = false;
+  }
+
+  command->mutable_output()->set_consumed(true);
+  Output(command);
+  return true;
+}
+
 bool Session::Revert(commands::Command* command) {
   DiscardPendingDirectCommitLearning(
       "revert_after_direct_commit_learning");
@@ -3658,7 +3817,11 @@ bool Session::Revert(commands::Command* command) {
   ClearPendingRerankedPreeditCommitAfterConvertCancel();
 
   if (context_->state() == ImeContext::PRECOMPOSITION) {
-    context_->mutable_converter()->Revert();
+    if (context_->GetConfig().preserve_learning_on_commit_undo()) {
+      context_->mutable_converter()->ConfirmLastCommitLearning();
+    } else {
+      context_->mutable_converter()->Revert();
+    }
     return EchoBackAndClearUndoContext(command);
   }
 
@@ -3710,6 +3873,22 @@ void Session::SetTable(std::shared_ptr<const composer::Table> table) {
 void Session::SetConfig(std::shared_ptr<const config::Config> config) {
   DCHECK(config);
   ClearUndoContext();
+  if (config->use_auto_conversion() || suppress_live_conversion_) {
+    // Keep the shared user config unchanged. Also protect callers that
+    // supply a Config directly instead of using ConfigHandler's normalization.
+    if (config->use_live_conversion()) {
+      auto normalized = std::make_shared<config::Config>(*config);
+      normalized->set_use_live_conversion(false);
+      config = std::move(normalized);
+    }
+    // A settings change must invalidate existing automatic live work, not
+    // just prevent scheduling new work. Keep ordinary/manual conversion.
+    if (live_conversion_pending_ ||
+        (live_conversion_active_ && live_conversion_from_composition_)) {
+      CancelLiveConversionForEditing();
+      ClearLiveConversionState();
+    }
+  }
   context_->SetConfig(std::move(config));
 }
 
@@ -3823,10 +4002,9 @@ bool Session::ConvertReverse(commands::Command* command) {
 }
 
 bool Session::RequestUndo(commands::Command* command) {
-  DiscardPendingDirectCommitLearning(
-      "undo_after_direct_commit_learning");
-  DiscardPendingZenzFeedback("undo_after_pending_feedback");
-
+  // This only requests a platform callback.  The platform may decline or be
+  // unable to delete committed text, so reversible learning is left intact
+  // until Undo() actually accepts the request.
   if (!(context_->state() &
         (ImeContext::PRECOMPOSITION | ImeContext::CONVERSION |
          ImeContext::COMPOSITION))) {
@@ -3850,12 +4028,6 @@ bool Session::RequestUndo(commands::Command* command) {
 }
 
 bool Session::Undo(commands::Command* command) {
-  DiscardPendingDirectCommitLearning(
-      "undo_command_after_direct_commit_learning");
-  DiscardPendingZenzFeedback("undo_command_after_pending_feedback");
-
-  ClearPendingRerankedPreeditCommitAfterConvertCancel();
-
   if (!(context_->state() &
         (ImeContext::PRECOMPOSITION | ImeContext::CONVERSION |
          ImeContext::COMPOSITION))) {
@@ -3865,14 +4037,17 @@ bool Session::Undo(commands::Command* command) {
 
   // Check the undo context
   if (!HasUndoContext()) {
-    return DoNothing(command);
-  }
-
-  // Roll back converter learning only for commit paths that actually used the
-  // converter. Pending-display Submit commits a visible string directly and
-  // therefore has no converter learning to revert.
-  if (ShouldRevertConverterOnUndo()) {
-    context_->mutable_converter()->Revert();
+    // Preserve the preedit/candidate presentation for a redundant Undo, but
+    // do not reset the converter or any reversible learning state.  Unlike
+    // DoNothing(), FillOutput() does not consume the converter's output.
+    OutputMode(command);
+    if (context_->state() == ImeContext::COMPOSITION ||
+        context_->state() == ImeContext::CONVERSION) {
+      context_->converter().FillOutput(context_->composer(),
+                                       command->mutable_output());
+      MaybeUpdateCandidateActionFooter(command->mutable_output());
+    }
+    return true;
   }
 
   size_t result_size = 0;
@@ -3881,10 +4056,32 @@ bool Session::Undo(commands::Command* command) {
     // Check the client's capability
     if (!(context_->client_capability().text_deletion() &
           commands::Capability::DELETE_PRECEDING_TEXT)) {
-      return DoNothing(command);
+      // DoNothing() may reset an active zero-query converter; do not touch
+      // reversible learning when the client cannot delete the committed text.
+      OutputMode(command);
+      return true;
     }
     result_size = Util::CharsLen(context_->output().result().value());
     cursor_offset = context_->output().result().cursor_offset();
+  }
+
+  // Validate before mutating any of the learning ledgers or undo snapshots.
+  // A failed Undo (e.g. DELETE_PRECEDING_TEXT not supported by the client)
+  // must not leave the committed text visible with its learning deleted.
+  DiscardPendingDirectCommitLearning(
+      "undo_command_after_direct_commit_learning");
+  DiscardPendingZenzFeedback("undo_command_after_pending_feedback");
+  ClearPendingRerankedPreeditCommitAfterConvertCancel();
+
+  // Roll back converter learning only for commit paths that actually used the
+  // converter. Pending-display Submit commits a visible string directly and
+  // therefore has no converter learning to revert.
+  if (ShouldRevertConverterOnUndo()) {
+    if (context_->GetConfig().preserve_learning_on_commit_undo()) {
+      context_->mutable_converter()->ConfirmLastCommitLearning();
+    } else {
+      context_->mutable_converter()->Revert();
+    }
   }
 
   PopUndoContext();
@@ -4005,6 +4202,79 @@ bool Session::SelectCandidateInternal(commands::Command* command) {
   command->mutable_output()->set_consumed(true);
   SetSessionState(ImeContext::CONVERSION, context_.get());
 
+  return true;
+}
+
+bool Session::UpdatePinnedCandidate(commands::Command* command, bool pin) {
+  const commands::SessionCommand& action = command->input().command();
+  if (context_->state() != ImeContext::CONVERSION ||
+      !context_->converter().CheckState(EngineConverterInterface::CONVERSION) ||
+      !action.has_id() || !action.has_text() || action.text().empty() ||
+      !action.has_pin_reading() || context_->GetConfig().incognito_mode() ||
+      context_->composer().GetInputFieldType() == commands::Context::PASSWORD ||
+      live_conversion_pending_ || live_conversion_active_) {
+    LOG(WARNING) << "[mozkey-pin] rejected: unsupported session state";
+    return DoNothing(command);
+  }
+
+  // Do not infer the reading from a candidate ID. IDs are transient and
+  // detached Zenz suggestions can reuse the same integer in another context.
+  std::vector<std::string> keys;
+  if (!context_->converter().GetConversionSegmentKeys(&keys) ||
+      keys.size() != 1 || keys[0].empty() ||
+      keys[0] != action.pin_reading()) {
+    LOG(WARNING) << "[mozkey-pin] rejected: reading or segmentation mismatch";
+    return DoNothing(command);
+  }
+
+  commands::Output snapshot;
+  context_->converter().FillOutput(context_->composer(), &snapshot);
+  if (!snapshot.has_candidate_window() ||
+      snapshot.candidate_window().category() != commands::CONVERSION) {
+    LOG(WARNING) << "[mozkey-pin] rejected: no visible conversion list";
+    return DoNothing(command);
+  }
+
+  bool matches_visible_candidate = false;
+  for (const auto& candidate : snapshot.candidate_window().candidate()) {
+    if (candidate.has_id() && candidate.id() == action.id() &&
+        candidate.value() == action.text()) {
+      matches_visible_candidate = true;
+      break;
+    }
+  }
+  if (!matches_visible_candidate) {
+    LOG(WARNING) << "[mozkey-pin] rejected: stale candidate identity";
+    return DoNothing(command);
+  }
+
+  // The renderer's identity match alone cannot distinguish normal, meta,
+  // command, or multi-segment candidates. Reject ineligible pins BEFORE any
+  // persistent write; leave a previous valid pin for this reading intact.
+  if (pin && !context_->converter().CanPinCandidate(
+                 action.id(), keys[0], action.text())) {
+    LOG(WARNING) << "[mozkey-pin] rejected: candidate is not promotable";
+    return DoNothing(command);
+  }
+
+  engine::PinnedCandidateStore& store =
+      engine::PinnedCandidateStore::Instance();
+  const bool saved = pin ? store.Pin(keys[0], action.text())
+                         : store.Unpin(keys[0], action.text());
+  if (!saved) {
+    LOG(WARNING) << "[mozkey-pin] rejected: store write or conditional unpin failed";
+    return DoNothing(command);
+  }
+  // A successful pin should be visible immediately. Move the in-memory
+  // candidate to the top without issuing a new conversion (or changing the
+  // user's stored history). On unpin, clear its marker now and let the next
+  // conversion compute ordinary ranking again.
+  if (pin && !context_->mutable_converter()->PromotePinnedCandidate(
+                 action.id(), keys[0], action.text())) {
+    LOG(WARNING) << "[mozkey-pin] persisted but in-place promotion unavailable";
+  }
+  command->mutable_output()->set_consumed(true);
+  Output(command);
   return true;
 }
 
@@ -4515,6 +4785,9 @@ bool Session::MaybeStartLiveConversionInternal(
   ConversionPreferences live_preferences =
       context_->converter().conversion_preferences();
   live_preferences.prefer_zipcode_literal_top = true;
+  // Live presentation is not an explicit choice of a candidate-only spelling.
+  // Keep Japanese conversion active and select a native Japanese result.
+  live_preferences.prevent_candidate_only_english_auto_selection = true;
   // Use the same client context as ordinary conversion.  The compatibility
   // ConvertWithPreferences wrapper supplies an empty Context, which discards
   // preceding_text needed by the contextual particle reranker in live mode.
@@ -5286,6 +5559,12 @@ bool Session::IgnoreStaleDelayedLiveConversion(commands::Command* command) {
   // A stale delayed callback must not return an empty Output. In TSF, an empty
   // consumed Output may clear the visible composition even though the server-side
   // composer still has text.
+  // A manual conversion can move us out of COMPOSITION. A pending display
+  // must never overwrite its explicit conversion result.
+  if (live_conversion_pending_ &&
+      context_->state() != ImeContext::COMPOSITION) {
+    CancelPendingLiveConversion();
+  }
   if (live_conversion_pending_) {
     OutputPendingLiveConversion(command);
     AttachCachedLiveConversionSuggestionCandidateWindow(
@@ -6472,8 +6751,20 @@ void Session::ConfirmPendingZenzFeedback() {
   pending_zenz_feedback_ = PendingZenzFeedback();
 }
 
-void Session::DiscardPendingZenzFeedback(absl::string_view reason) {
+void Session::DiscardPendingZenzFeedback(absl::string_view reason,
+                                         bool force_rollback) {
   if (!pending_zenz_feedback_.pending) {
+    return;
+  }
+
+  // Only an accepted Zenz commit or an actually observed final Mozc commit
+  // qualifies for retention.  An uncommitted Zenz proposal is not evidence.
+  if (!force_rollback &&
+      context_->GetConfig().preserve_learning_on_commit_undo() &&
+      (pending_zenz_feedback_.action ==
+           PendingZenzFeedback::Action::kAccepted ||
+       pending_zenz_feedback_.has_final_committed_value)) {
+    ConfirmPendingZenzFeedback();
     return;
   }
 
@@ -6573,6 +6864,14 @@ void Session::ConfirmPendingDirectCommitLearning(absl::string_view reason) {
     return;
   }
 
+  // The current converter may already have been Reset() by a direct commit.
+  // Finalize the saved commit's revert state without undoing its learning.
+  if (pending_direct_commit_learning_.revert_context != nullptr) {
+    pending_direct_commit_learning_.revert_context
+        ->mutable_converter()
+        ->ConfirmLastCommitLearning();
+  }
+
   ZenzDebugOutput(absl::StrCat(
       "[direct-commit-learning] confirm reason=", reason,
       " original_reason=", pending_direct_commit_learning_.reason,
@@ -6584,8 +6883,15 @@ void Session::ConfirmPendingDirectCommitLearning(absl::string_view reason) {
   pending_direct_commit_learning_ = PendingDirectCommitLearning();
 }
 
-void Session::DiscardPendingDirectCommitLearning(absl::string_view reason) {
+void Session::DiscardPendingDirectCommitLearning(absl::string_view reason,
+                                                 bool force_rollback) {
   if (!pending_direct_commit_learning_.pending) {
+    return;
+  }
+
+  if (!force_rollback &&
+      context_->GetConfig().preserve_learning_on_commit_undo()) {
+    ConfirmPendingDirectCommitLearning(reason);
     return;
   }
 
@@ -6612,11 +6918,9 @@ void Session::HandlePendingDirectCommitLearningForKeyEvent(
     return;
   }
 
-  if (IsPendingDirectCommitLearningDiscardKey(key)) {
-    DiscardPendingDirectCommitLearning("discard_key_after_direct_commit");
-    return;
-  }
-
+  // Called after command dispatch has selected InsertCharacter.  The raw key
+  // could be Backspace/Escape in a custom mapping: its physical identity must
+  // never turn an insertion action into a learning rollback.
   if (IsPureModifierKeyEvent(key)) {
     return;
   }
@@ -6632,7 +6936,7 @@ void Session::HandlePendingDirectCommitLearningForSessionCommand(
 
   switch (type) {
     case commands::SessionCommand::REVERT:
-    case commands::SessionCommand::UNDO:
+      // UNDO is handled by Undo() after validating text restoration support.
       DiscardPendingDirectCommitLearning(
           "session_command_discard_after_direct_commit");
       break;
@@ -6682,7 +6986,7 @@ void Session::HandlePendingZenzFeedbackForSessionCommand(
     commands::SessionCommand::CommandType type) {
   switch (type) {
     case commands::SessionCommand::REVERT:
-    case commands::SessionCommand::UNDO:
+      // UNDO is handled by Undo() after validating text restoration support.
       DiscardPendingZenzFeedback("session_command_discard");
       break;
     case commands::SessionCommand::RESET_CONTEXT:
@@ -7072,6 +7376,10 @@ bool Session::MaybeApplyZenzFeedbackLiveCorrection(
     }
 
     const std::string adopted_feedback_value = adoption.value;
+    if (IsCandidateOnlyAutomaticEnglishValue(
+            *context_, adopted_feedback_value)) {
+      continue;
+    }
 
     // Adoption may safely repair a learned Zenz candidate back to the exact
     // normal Mozc surface. Such a result has no presentation value and must not
@@ -7999,6 +8307,14 @@ bool Session::ApplyZenzLiveCorrectionResult(
         command, "same_as_mozc_after_adoption");
   }
 
+  // Zenz may correct ordinary Japanese, but it must not turn a
+  // CANDIDATE_ONLY spelling into an automatic English commit.
+  if (IsCandidateOnlyAutomaticEnglishValue(*context_, zenz_value)) {
+    CancelPendingZenzLiveCorrection();
+    return OutputCurrentLiveConversionAfterZenzStop(
+        command, "candidate_only_english_requires_explicit_selection");
+  }
+
   const ZenzTextPrivacyDecision adopted_value_privacy =
       EvaluateZenzLiveValuePrivacy(zenz_value);
   if (!adopted_value_privacy.allow) {
@@ -8423,6 +8739,7 @@ bool Session::CommitPendingLiveConversionDisplayForSubmit(
 }
 
 void Session::set_client_capability(commands::Capability capability) {
+  suppress_live_conversion_ = capability.suppress_live_conversion();
   *context_->mutable_client_capability() = std::move(capability);
 }
 
@@ -8837,6 +9154,31 @@ bool Session::InsertCharacter(commands::Command* command) {
               .HasTrailingDisplayedAmbiguousRomanResult() &&
           context_->composer().GetQueryForPrediction() !=
               composer_after_insert_for_suggestion.GetQueryForPrediction()) {
+        should_hold_pending_roman_suggestion = false;
+      }
+    }
+
+    // When a registered CANDIDATE_ONLY token becomes exact, the previous
+    // Japanese suggestion is no longer the right list. Refresh *once* for the
+    // whole raw token. Ordinary pending-Roman HOLD remains unchanged, and the
+    // converter retains ownership of candidate IDs and selection state.
+    if (should_hold_pending_roman_suggestion &&
+        context_->GetConfig().enable_english_input_exceptions() &&
+        context_->GetConfig().preedit_method() == config::Config::ROMAN &&
+        composer_after_insert_for_suggestion.GetInputMode() ==
+            transliteration::HIRAGANA &&
+        composer_after_insert_for_suggestion.GetInputFieldType() !=
+            commands::Context::PASSWORD &&
+        !composer_after_insert_for_suggestion
+             .suppress_language_aware_raw_input() &&
+        composer_after_insert_for_suggestion.GetCursor() ==
+            composer_after_insert_for_suggestion.GetLength()) {
+      const auto* rule = composer::EnglishInputExceptions::Find(
+          context_->GetConfig(),
+          composer_after_insert_for_suggestion.GetRawString());
+      if (rule != nullptr &&
+          rule->behavior() ==
+              composer::EnglishInputExceptions::Entry::CANDIDATE_ONLY) {
         should_hold_pending_roman_suggestion = false;
       }
     }
@@ -9415,24 +9757,48 @@ bool Session::CommitHead(size_t count, commands::Command* command) {
 }
 
 bool Session::CommitFirstSuggestion(commands::Command* command) {
+  const bool active_live_suggestion =
+      context_->state() == ImeContext::CONVERSION && live_conversion_active_ &&
+      live_conversion_from_composition_ &&
+      context_->GetConfig().use_live_conversion();
   if (!(context_->state() == ImeContext::COMPOSITION ||
-        context_->state() == ImeContext::PRECOMPOSITION)) {
+        context_->state() == ImeContext::PRECOMPOSITION ||
+        active_live_suggestion)) {
     return DoNothing(command);
   }
 
-  // A delayed live conversion displays suggestions from a cloned context,
-  // while the real converter may still own suggestions for an older reading.
-  // Commit the exact displayed first suggestion, or fail closed.
-  if (live_conversion_pending_) {
+  // The live converter and the passive suggestion have different owners.
+  // Never mutate either owner until the displayed suggestion has committed.
+  const bool has_live_snapshot =
+      live_conversion_pending_ || active_live_suggestion;
+  auto preserve_output_on_failure = [&]() {
+    if (!has_live_snapshot) {
+      return DoNothing(command);
+    }
+    // A failed physical key must re-publish the actual visible preedit, not
+    // the hidden live converter's candidate list. Re-arm delayed conversion
+    // because this key response replaces the previous callback on some TSF
+    // clients.
+    const bool output_ok = IgnoreStaleDelayedLiveConversion(command);
+    if (output_ok && live_conversion_pending_) {
+      AttachDelayedLiveConversionCallback(command);
+    }
+    return output_ok;
+  };
+  const ImeContext* suggestion_context = context_.get();
+  if (has_live_snapshot) {
     const commands::CandidateWindow& window =
-        pending_live_conversion_suggestion_candidate_window_;
-    const ImeContext* suggestion_context =
-        pending_live_conversion_suggestion_context_.get();
+        live_conversion_pending_
+            ? pending_live_conversion_suggestion_candidate_window_
+            : live_conversion_suggestion_candidate_window_;
+    suggestion_context = live_conversion_pending_
+                             ? pending_live_conversion_suggestion_context_.get()
+                             : live_conversion_suggestion_context_.get();
     if (!IsPassiveLiveSuggestionCandidateWindow(window) ||
         suggestion_context == nullptr ||
         suggestion_context->composer().GetQueryForConversion() !=
             context_->composer().GetQueryForConversion()) {
-      return DoNothing(command);
+      return preserve_output_on_failure();
     }
     commands::Output snapshot_output;
     suggestion_context->converter().FillOutput(
@@ -9440,27 +9806,52 @@ bool Session::CommitFirstSuggestion(commands::Command* command) {
     if (!snapshot_output.has_candidate_window() ||
         !HaveSamePassiveSuggestionCandidates(
             window, snapshot_output.candidate_window())) {
-      return DoNothing(command);
+      return preserve_output_on_failure();
     }
-
-    auto displayed_context = std::make_unique<ImeContext>(*suggestion_context);
-    ClearLiveConversionState();
-    context_ = std::move(displayed_context);
   }
 
-  if (!context_->converter().IsActive()) {
-    return DoNothing(command);
+  // Commit on a detached converter. EngineConverter::CommitSuggestionByIndex()
+  // can fail after changing its internal result/state; on failure we must keep
+  // the original reading, candidate list, live state, Zenz feedback and Undo.
+  if (suggestion_context == nullptr ||
+      !suggestion_context->converter().CheckState(
+          EngineConverterInterface::SUGGESTION)) {
+    return preserve_output_on_failure();
   }
-  command->mutable_output()->set_consumed(true);
-
-  PushUndoContext();
-
+  auto committed_context = std::make_unique<ImeContext>(*suggestion_context);
   constexpr int kFirstIndex = 0;
   size_t committed_key_size = 0;
-  context_->mutable_converter()->CommitSuggestionByIndex(
-      kFirstIndex, context_->composer(), command->input().context(),
-      &committed_key_size);
+  if (!committed_context->mutable_converter()->CommitSuggestionByIndex(
+          kFirstIndex, committed_context->composer(),
+          command->input().context(), &committed_key_size)) {
+    return preserve_output_on_failure();
+  }
 
+  // Clone() drops reversible external-learning ownership. If an ordinary
+  // suggestion is being committed, move any outstanding ownership from its
+  // original context to the successful successor; do not lose the handles.
+  if (!has_live_snapshot &&
+      !context_->mutable_converter()
+           ->TransferExternalConversionLearningOwnershipTo(
+               committed_context->mutable_converter())) {
+    committed_context->mutable_converter()->Revert();
+    return preserve_output_on_failure();
+  }
+
+  // Only a successful commit is a user decision. Keep an unmodified snapshot
+  // for Undo, and reject visible Zenz only after success is established.
+  if (has_live_snapshot) {
+    auto undo_context = std::make_unique<ImeContext>(*suggestion_context);
+    if (active_live_suggestion && HasVisibleZenzLiveCorrection()) {
+      SetPendingZenzFeedbackRejected("commit_visible_suggestion_after_zenz");
+    }
+    ClearLiveConversionState();
+    context_ = std::move(undo_context);
+  }
+  command->mutable_output()->set_consumed(true);
+  PushUndoContext();
+
+  context_ = std::move(committed_context);
   SetSessionState(ImeContext::PRECOMPOSITION, context_.get());
 
   // Get suggestion if zero_query_suggestion is set.
@@ -10051,6 +10442,8 @@ bool Session::ConvertToTransliteration(
           context_->composer(), type)) {
     return false;
   }
+  // An explicit transliteration supersedes the delayed live-conversion view.
+  CancelPendingLiveConversion();
   SetSessionState(ImeContext::CONVERSION, context_.get());
   Output(command);
   return true;
@@ -10086,6 +10479,7 @@ bool Session::SwitchKanaType(commands::Command* command) {
   if (!context_->mutable_converter()->SwitchKanaType(context_->composer())) {
     return false;
   }
+  CancelPendingLiveConversion();
   SetSessionState(ImeContext::CONVERSION, context_.get());
   Output(command);
   return true;
@@ -10096,6 +10490,7 @@ bool Session::DisplayAsHiragana(commands::Command* command) {
   if (context_->state() == ImeContext::CONVERSION) {
     return ConvertToHiragana(command);
   } else {  // context_->state() == ImeContext::COMPOSITION
+    CancelPendingLiveConversion();
     context_->mutable_composer()->SetOutputMode(transliteration::HIRAGANA);
     OutputComposition(command);
     return true;
@@ -10107,6 +10502,7 @@ bool Session::DisplayAsFullKatakana(commands::Command* command) {
   if (context_->state() == ImeContext::CONVERSION) {
     return ConvertToFullKatakana(command);
   } else {  // context_->state() == ImeContext::COMPOSITION
+    CancelPendingLiveConversion();
     context_->mutable_composer()->SetOutputMode(transliteration::FULL_KATAKANA);
     OutputComposition(command);
     return true;
@@ -10118,6 +10514,7 @@ bool Session::DisplayAsHalfKatakana(commands::Command* command) {
   if (context_->state() == ImeContext::CONVERSION) {
     return ConvertToHalfKatakana(command);
   } else {  // context_->state() == ImeContext::COMPOSITION
+    CancelPendingLiveConversion();
     context_->mutable_composer()->SetOutputMode(transliteration::HALF_KATAKANA);
     OutputComposition(command);
     return true;
@@ -10129,6 +10526,7 @@ bool Session::TranslateFullASCII(commands::Command* command) {
   if (context_->state() == ImeContext::CONVERSION) {
     return ConvertToFullASCII(command);
   } else {  // context_->state() == ImeContext::COMPOSITION
+    CancelPendingLiveConversion();
     context_->mutable_composer()->SetOutputMode(
         transliteration::T13n::ToggleFullAsciiTypes(
             context_->composer().GetOutputMode()));
@@ -10142,6 +10540,7 @@ bool Session::TranslateHalfASCII(commands::Command* command) {
   if (context_->state() == ImeContext::CONVERSION) {
     return ConvertToHalfASCII(command);
   } else {  // context_->state() == ImeContext::COMPOSITION
+    CancelPendingLiveConversion();
     context_->mutable_composer()->SetOutputMode(
         transliteration::T13n::ToggleHalfAsciiTypes(
             context_->composer().GetOutputMode()));
@@ -10276,6 +10675,7 @@ bool Session::ConvertToHalfWidth(commands::Command* command) {
           context_->composer())) {
     return false;
   }
+  CancelPendingLiveConversion();
   SetSessionState(ImeContext::CONVERSION, context_.get());
   Output(command);
   return true;
@@ -10308,6 +10708,7 @@ bool Session::TranslateHalfWidth(commands::Command* command) {
       // transliteration::HALF_ASCII_something
       return TranslateHalfASCII(command);
     }
+    CancelPendingLiveConversion();
     OutputComposition(command);
     return true;
   }

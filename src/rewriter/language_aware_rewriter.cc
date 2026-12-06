@@ -29,6 +29,7 @@
 
 #include "rewriter/language_aware_rewriter.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -38,6 +39,7 @@
 #include "base/japanese_util.h"
 #include "base/util.h"
 #include "composer/composer.h"
+#include "composer/english_input_exceptions.h"
 #include "converter/attribute.h"
 #include "converter/candidate.h"
 #include "converter/segments.h"
@@ -47,6 +49,7 @@
 #include "protocol/config.pb.h"
 #include "request/conversion_request.h"
 #include "rewriter/rewriter_interface.h"
+#include "transliteration/transliteration.h"
 
 namespace mozc {
 
@@ -108,6 +111,54 @@ int LanguageAwareRewriter::capability(const ConversionRequest& request) const {
 }
 
 namespace {
+constexpr size_t kMaxShiftedAsciiRescueLength = 15;
+
+// Only an explicitly registered AUTO_ASCII token followed by Japanese input
+// identifies a mixed-script composition whose full raw keystrokes should not
+// appear in passive suggestions (e.g. "githubwot" -> "githubをt").
+// A shifted ASCII prefix is not sufficient evidence: "AIdev" -> "AIでv"
+// must retain its original raw-ASCII rescue candidate.
+bool HasRegisteredEnglishWordFollowedByJapanese(
+    const composer::ComposerData& composer, const config::Config& config) {
+  const std::string preedit = composer.GetStringForPreedit();
+  size_t latin_start = 0;
+  size_t latin_letters = 0;
+  size_t char_offset = 0;
+  for (size_t i = 0; i < preedit.size();) {
+    const unsigned char byte = static_cast<unsigned char>(preedit[i]);
+    if ((byte >= 'a' && byte <= 'z') ||
+        (byte >= 'A' && byte <= 'Z')) {
+      if (latin_letters == 0) latin_start = i;
+      ++latin_letters;
+      ++char_offset;
+      ++i;
+      continue;
+    }
+    size_t char_bytes = 0;
+    const Util::ScriptType script =
+        Util::GetFirstScriptType(absl::string_view(preedit).substr(i),
+                                 &char_bytes);
+    if (latin_letters >= 2 &&
+        (script == Util::HIRAGANA || script == Util::KATAKANA ||
+         script == Util::KANJI)) {
+      const std::string word = preedit.substr(latin_start, latin_letters);
+      const auto* rule =
+          composer::EnglishInputExceptions::Find(config, word);
+      if (rule != nullptr &&
+          rule->behavior() ==
+              config::Config::EnglishInputException::AUTO_ASCII &&
+          composer.GetRawSubString(char_offset - latin_letters,
+                                   latin_letters) == word) {
+        return true;
+      }
+    }
+    latin_letters = 0;
+    ++char_offset;
+    i += char_bytes == 0 ? 1 : char_bytes;
+  }
+  return false;
+}
+
 bool IsRawQuery(const composer::ComposerData& composer,
                 const DictionaryInterface* dictionary, int* rank) {
   const std::string raw_text = composer.GetRawString();
@@ -227,6 +278,28 @@ bool LanguageAwareRewriter::FillRawText(const ConversionRequest& request,
     return false;
   }
 
+  // Do not insert the entire raw keystroke sequence (e.g. "githubwot")
+  // while composing intentional mixed Japanese + literal English text
+  // ("githubをｔ"). The existing language-aware rescue is still useful for
+  // truly mis-typed English ("python", "iPhone") and is untouched there.
+  // This applies only to passive suggestions with an unresolved Roman tail.
+  if (request.request_type() == ConversionRequest::SUGGESTION &&
+      request.config().enable_english_input_exceptions() &&
+      request.config().preedit_method() == config::Config::ROMAN &&
+      request.request().special_romanji_table() ==
+          commands::Request::DEFAULT_TABLE) {
+    const composer::ComposerData& composer = request.composer();
+    if (!composer.suppress_language_aware_raw_input() &&
+        composer.GetInputMode() == transliteration::HIRAGANA &&
+        composer.GetInputFieldType() != commands::Context::PASSWORD &&
+        composer.GetCursor() == composer.GetLength() &&
+        composer.GetPendingRomanInputLength() != 0 &&
+        HasRegisteredEnglishWordFollowedByJapanese(
+            composer, request.config())) {
+      return false;
+    }
+  }
+
   int rank = 0;
   if (!IsRawQuery(request.composer(), dictionary_, &rank)) {
     return false;
@@ -250,6 +323,22 @@ bool LanguageAwareRewriter::FillRawText(const ConversionRequest& request,
   }
 
   const std::string raw_string = request.composer().GetRawString();
+  // Limit only speculative passive rescue after an actual shifted-uppercase
+  // run returned to Japanese mode. Keep dictionary-backed and independently
+  // generated candidates, other rescue paths, and explicit prediction intact.
+  const bool suppress_raw_rescue =
+      request.request_type() == ConversionRequest::SUGGESTION &&
+      request.config().preedit_method() == config::Config::ROMAN &&
+      request.config().shift_key_mode_switch() ==
+          config::Config::ASCII_INPUT_MODE &&
+      request.request().special_romanji_table() ==
+          commands::Request::DEFAULT_TABLE &&
+      !IsMobileRequest(request) &&
+      request.composer().GetInputMode() == transliteration::HIRAGANA &&
+      request.composer().has_shifted_ascii_rescue_context() &&
+      raw_string.size() > kMaxShiftedAsciiRescueLength &&
+      Util::IsAscii(raw_string) && !dictionary_->HasValue(raw_string);
+  bool modified = false;
 
   uint16_t lid = unknown_id_;
   uint16_t rid = unknown_id_;
@@ -278,6 +367,7 @@ bool LanguageAwareRewriter::FillRawText(const ConversionRequest& request,
     if (existing_index >= 0) {
       if (existing_index != 0) {
         segment->move_candidate(existing_index, 0);
+        modified = true;
       }
     } else {
       converter::Candidate* preedit_candidate = segment->insert_candidate(0);
@@ -290,7 +380,14 @@ bool LanguageAwareRewriter::FillRawText(const ConversionRequest& request,
       preedit_candidate->attributes |=
           converter::Attribute::NO_VARIANTS_EXPANSION |
           converter::Attribute::NO_EXTRA_DESCRIPTION;
+      modified = true;
     }
+  }
+
+  // Do not discard the mixed-script preedit candidate above, or mutate any
+  // independently generated candidate, when the raw rescue is out of budget.
+  if (suppress_raw_rescue) {
+    return modified;
   }
 
   // Create a candidate.
