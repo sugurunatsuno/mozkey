@@ -14,6 +14,12 @@ object MozcMessages {
     fun specialKey(key: KeyEvent.SpecialKey): KeyEvent =
         KeyEvent.newBuilder().setSpecialKey(key).build()
 
+    fun specialKeyWithModifiers(key: KeyEvent.SpecialKey, vararg modifiers: KeyEvent.ModifierKey): KeyEvent {
+        val builder = KeyEvent.newBuilder().setSpecialKey(key)
+        modifiers.forEach { builder.addModifierKeys(it) }
+        return builder.build()
+    }
+
     fun command(type: SessionCommand.CommandType): SessionCommand =
         SessionCommand.newBuilder().setType(type).build()
 
@@ -47,4 +53,19 @@ object MozcMessages {
         }
         return builder.build()
     }
+
+    /**
+     * Physical keyboard request: the default (desktop) romaji table interprets
+     * key codes as typed, instead of a touch layout's flick/QWERTY table.
+     */
+    fun hardwareRequest(): Request =
+        Request.newBuilder()
+            .setMixedConversion(true)
+            .setZeroQuerySuggestion(true)
+            .setUpdateInputModeFromSurroundingText(false)
+            .setAutoPartialSuggestion(true)
+            .setSpaceOnAlphanumeric(Request.SpaceOnAlphanumeric.SPACE_OR_CONVERT_KEEPING_COMPOSITION)
+            .setSpecialRomanjiTable(Request.SpecialRomanjiTable.DEFAULT_TABLE)
+            .setKanaModifierInsensitiveConversion(false)
+            .build()
 }
