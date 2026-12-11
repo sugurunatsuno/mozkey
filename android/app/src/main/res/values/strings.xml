@@ -31,6 +31,15 @@
     <string name="settings_show_ime_switch_key_note">🌐キーで他のキーボードへ切り替えます</string>
     <string name="settings_haptic">キー入力時に振動する</string>
 
+    <string name="settings_hardware">物理キーボード</string>
+    <string name="settings_hardware_hide_soft_keyboard">画面キーボードを隠す</string>
+    <string name="settings_hardware_hide_soft_keyboard_note">物理キーボードをつないでいるあいだ、画面のキーボードを表示しません</string>
+    <string name="settings_hardware_switch_key">日英切替ショートカット</string>
+    <string name="settings_hardware_switch_key_note">物理キーボードで、かなと英数を切り替えるキーの組み合わせです</string>
+    <string name="settings_hardware_switch_shift_space">Shift + Space</string>
+    <string name="settings_hardware_switch_ctrl_space">Ctrl + Space</string>
+    <string name="settings_hardware_switch_alt_space">Alt + Space</string>
+
     <string name="settings_dictionary">辞書</string>
     <string name="settings_dictionary_open">ユーザー辞書</string>
     <string name="settings_dictionary_note">単語の登録・編集・削除</string>

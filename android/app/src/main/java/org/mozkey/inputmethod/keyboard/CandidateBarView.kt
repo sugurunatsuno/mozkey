@@ -1,6 +1,7 @@
 package org.mozkey.inputmethod.keyboard
 
 import android.content.Context
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.util.TypedValue
 import android.view.Gravity
@@ -21,17 +22,39 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
     var onCandidateSelected: ((Candidate) -> Unit)? = null
 
+    /** Invoked when the mode badge is tapped; the service switches kana / alphabet. */
+    var onModeToggle: (() -> Unit)? = null
+
     private var theme = Theme.from(context)
+    private val modeBadge = TextView(context)
     private val statusDot = View(context)
     private val scroll = HorizontalScrollView(context)
     private val strip = LinearLayout(context)
     private val chips = ArrayList<TextView>()
     private var candidates: List<Candidate> = emptyList()
     private var status = Status.NONE
+    private var modeLabel = ""
+    private var modeVisible = true
 
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
+
+        modeBadge.apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            gravity = Gravity.CENTER
+            maxLines = 1
+            minWidth = dp(44f)
+            setPadding(dp(8f), 0, dp(8f), 0)
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { onModeToggle?.invoke() }
+        }
+        addView(modeBadge, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT).apply {
+            marginStart = dp(8f)
+            marginEnd = dp(2f)
+        })
 
         val dotSize = dp(8f)
         addView(statusDot, LayoutParams(dotSize, dotSize).apply {
@@ -60,7 +83,27 @@ class CandidateBarView(context: Context) : LinearLayout(context) {
 
     private fun applyTheme() {
         setBackgroundColor(theme.background)
+        modeBadge.setTextColor(theme.text)
+        modeBadge.background = GradientDrawable().apply {
+            setColor(theme.functionalKey)
+            cornerRadius = dp(9f).toFloat()
+        }
+        modeBadge.visibility = if (modeVisible && modeLabel.isNotEmpty()) View.VISIBLE else View.GONE
         updateStatusDot()
+    }
+
+    /**
+     * Labels the mode badge with the current input mode ("あ" for kana, "A" for
+     * alphabet). The service shows it while a hardware keyboard is in use and
+     * hides it again once the on-screen keyboard takes over.
+     */
+    fun setInputModeLabel(label: String, visible: Boolean = true) {
+        modeLabel = label
+        modeVisible = visible
+        modeBadge.text = label
+        modeBadge.contentDescription =
+            if (label.isEmpty()) null else "$label、タップで日英切替"
+        applyTheme()
     }
 
     fun setStatus(newStatus: Status) {

@@ -92,6 +92,22 @@ class SettingsActivity : Activity() {
             )
         )
 
+        // ---- 物理キーボード
+        content.addView(ui.sectionTitle(getString(R.string.settings_hardware)))
+        content.addView(
+            ui.card(
+                ui.toggleRow(
+                    getString(R.string.settings_hardware_hide_soft_keyboard),
+                    getString(R.string.settings_hardware_hide_soft_keyboard_note),
+                    prefs.hardwareHideSoftKeyboard,
+                ) { prefs.hardwareHideSoftKeyboard = it },
+                switchKeyRow(),
+                ui.block(
+                    ui.label(getString(R.string.settings_hardware_switch_key_note), 12.5f, ui.secondary),
+                ),
+            )
+        )
+
         // ---- キーボードの見た目
         content.addView(ui.sectionTitle(getString(R.string.settings_appearance)))
         content.addView(
@@ -266,6 +282,30 @@ class SettingsActivity : Activity() {
         }
         return ui.block(label, slider, resetRow)
     }
+
+    /** Row that cycles Shift + Space → Ctrl + Space → Alt + Space on tap. */
+    private fun switchKeyRow(): View {
+        val choices = Prefs.HardwareSwitchKey.values()
+        var holder: View? = null
+        val row = ui.actionRow(
+            getString(R.string.settings_hardware_switch_key),
+            switchKeyLabel(prefs.hardwareSwitchKey),
+        ) {
+            val next = choices[(prefs.hardwareSwitchKey.ordinal + 1) % choices.size]
+            prefs.hardwareSwitchKey = next
+            holder?.let { ui.setSubtitle(it, switchKeyLabel(next), false) }
+        }
+        holder = row
+        return row
+    }
+
+    private fun switchKeyLabel(key: Prefs.HardwareSwitchKey): String = getString(
+        when (key) {
+            Prefs.HardwareSwitchKey.SHIFT_SPACE -> R.string.settings_hardware_switch_shift_space
+            Prefs.HardwareSwitchKey.CTRL_SPACE -> R.string.settings_hardware_switch_ctrl_space
+            Prefs.HardwareSwitchKey.ALT_SPACE -> R.string.settings_hardware_switch_alt_space
+        }
+    )
 
     /** Numbers and flags only; never any typed text. */
     private fun diagnosticsText(): String {

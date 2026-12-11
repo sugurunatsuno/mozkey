@@ -8,6 +8,13 @@ class Prefs(context: Context) {
 
     enum class KanaLayout { FLICK, QWERTY }
 
+    /** Physical keyboard shortcut that switches between kana and alphabet. */
+    enum class HardwareSwitchKey(val prefValue: String) {
+        SHIFT_SPACE("shift_space"),
+        CTRL_SPACE("ctrl_space"),
+        ALT_SPACE("alt_space"),
+    }
+
     val raw: SharedPreferences =
         context.applicationContext.getSharedPreferences(FILE, Context.MODE_PRIVATE)
 
@@ -70,6 +77,20 @@ class Prefs(context: Context) {
         get() = raw.getBoolean(KEY_SHOW_IME_SWITCH_KEY, true)
         set(value) = raw.edit().putBoolean(KEY_SHOW_IME_SWITCH_KEY, value).apply()
 
+    /** Keeps the on-screen keyboard out of the way while a hardware keyboard is connected. */
+    var hardwareHideSoftKeyboard: Boolean
+        get() = raw.getBoolean(KEY_HARDWARE_HIDE_SOFT_KEYBOARD, true)
+        set(value) = raw.edit().putBoolean(KEY_HARDWARE_HIDE_SOFT_KEYBOARD, value).apply()
+
+    /** Shortcut the hardware keyboard uses to switch between kana and alphabet. */
+    var hardwareSwitchKey: HardwareSwitchKey
+        get() {
+            val stored = raw.getString(KEY_HARDWARE_SWITCH_KEY, null)
+            return HardwareSwitchKey.values().firstOrNull { it.prefValue == stored }
+                ?: HardwareSwitchKey.SHIFT_SPACE
+        }
+        set(value) = raw.edit().putString(KEY_HARDWARE_SWITCH_KEY, value.prefValue).apply()
+
     companion object {
         private const val FILE = "mozkey"
         const val KEY_KANA_LAYOUT = "kana_layout"
@@ -80,6 +101,8 @@ class Prefs(context: Context) {
         const val KEY_INCOGNITO = "incognito"
         const val KEY_PHRASE_HISTORY = "phrase_history"
         const val KEY_SHOW_IME_SWITCH_KEY = "show_ime_switch_key"
+        const val KEY_HARDWARE_HIDE_SOFT_KEYBOARD = "hardware_hide_soft_keyboard"
+        const val KEY_HARDWARE_SWITCH_KEY = "hardware_switch_key"
         const val KEY_KEYBOARD_HEIGHT = "keyboard_height_percent"
         const val KEY_FLICK_PREVIEW = "flick_preview"
         const val KEY_KEYBOARD_THEME = "keyboard_theme"
