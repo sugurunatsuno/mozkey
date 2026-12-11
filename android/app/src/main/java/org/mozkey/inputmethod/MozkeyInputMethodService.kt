@@ -1,6 +1,7 @@
 package org.mozkey.inputmethod
 
 import android.content.SharedPreferences
+import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
@@ -28,9 +29,12 @@ import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.Result
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoCommands.SessionCommand
 import org.mozc.android.inputmethod.japanese.protobuf.ProtoConfig.Config
 import org.mozkey.inputmethod.engine.Diagnostics
+import org.mozkey.inputmethod.engine.HardwareKeyHandler
+import org.mozkey.inputmethod.engine.HardwareKeyResult
 import org.mozkey.inputmethod.engine.MozcEngine
 import org.mozkey.inputmethod.engine.MozcMessages
 import org.mozkey.inputmethod.engine.PhraseHistory
+import org.mozkey.inputmethod.engine.SwitchShortcut
 import org.mozkey.inputmethod.keyboard.CandidateBarView
 import org.mozkey.inputmethod.keyboard.FunctionKey
 import org.mozkey.inputmethod.keyboard.KeyAction
@@ -101,6 +105,16 @@ class MozkeyInputMethodService :
     private var fieldIncognito = false
     private var fieldIsPassword = false
 
+    /** Physical key codes whose key-down was consumed, so their key-up is swallowed too. */
+    private val consumedHardwareKeys = HashSet<Int>()
+
+    /** What the candidate bar's mode badge currently shows, to avoid re-creating its drawables. */
+    private var modeBadgeLabel: String? = null
+    private var modeBadgeVisible = false
+
+    /** Hardware-keyboard state the session request was last built for. */
+    private var hardwareKeyboardActive = false
+
     private val isKanaMode: Boolean
         get() = mode == KeyboardMode.KANA_FLICK || mode == KeyboardMode.KANA_QWERTY
 
@@ -110,6 +124,7 @@ class MozkeyInputMethodService :
         super.onCreate()
         prefs = Prefs(this)
         prefs.raw.registerOnSharedPreferenceChangeListener(this)
+        hardwareKeyboardActive = isHardwareKeyboardActive()
         zenz = ZenzManager(applicationContext)
         ZenzManager.current = zenz
         engine = MozcEngine(this)
@@ -118,7 +133,7 @@ class MozkeyInputMethodService :
         engine.initialize { ok ->
             Diagnostics.engineReady = ok
             if (ok) {
-                engine.setRequest(MozcMessages.mobileRequest(prefs.kanaLayout))
+                engine.setRequest(mozcRequest())
                 applyConfig()
                 maybeLoadZenz()
             }
@@ -137,6 +152,13 @@ class MozkeyInputMethodService :
 
     override fun onEvaluateFullscreenMode(): Boolean = false
 
+    /**
+     * A physical keyboard replaces the keys, but the candidate bar still has to be
+     * shown, so the input view stays up even when the soft keyboard is hidden.
+     */
+    override fun onEvaluateInputViewShown(): Boolean =
+        super.onEvaluateInputViewShown() || isHardwareKeyboardActive()
+
     override fun onCreateInputView(): View {
         val theme = Theme.from(this)
         val root = LinearLayout(this).apply {
@@ -153,6 +175,8 @@ class MozkeyInputMethodService :
             if (entry != null) commitHistoryPhrase(entry)
             else sendSessionCommand(MozcMessages.submitCandidate(candidate.id))
         }
+        // Tapping the mode badge switches kana / alphabet, like the switch shortcut.
+        bar.onModeToggle = { switchMode(if (isKanaMode) KeyboardMode.ALPHABET else kanaMode()) }
         val barHeight = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, 44f, resources.displayMetrics
         ).toInt()
@@ -192,14 +216,38 @@ class MozkeyInputMethodService :
 
         keyboardView = keyboard
         candidateBar = bar
+        // The new bar starts without a badge, so forget what the old one showed.
+        modeBadgeLabel = null
+        modeBadgeVisible = false
         updateKeyboard()
+        updateInputViewVisibility()
         return root
+    }
+
+    override fun onStartInput(attribute: EditorInfo, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        // A physical keyboard can type into a field whose on-screen keyboard is
+        // never shown, so the field state is prepared here as well.
+        consumedHardwareKeys.clear()
+        applyEditorInfo(attribute)
+        if (restarting) abandonComposition(finishInEditor = false)
+        applyConfig()
+        maybeLoadZenz()
+        updateInputViewVisibility()
+        updateKeyboard()
     }
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
         abandonComposition(finishInEditor = false)
+        applyEditorInfo(info)
+        applyConfig()
+        maybeLoadZenz()
+        updateKeyboard()
+    }
 
+    /** Reads the editor's input type and options: password flag, initial mode, enter label. */
+    private fun applyEditorInfo(info: EditorInfo) {
         val inputClass = info.inputType and InputType.TYPE_MASK_CLASS
         val variation = info.inputType and InputType.TYPE_MASK_VARIATION
         fieldIsPassword = inputClass == InputType.TYPE_CLASS_TEXT && (
@@ -232,10 +280,6 @@ class MozkeyInputMethodService :
             EditorInfo.IME_ACTION_DONE -> "完了"
             else -> KeyboardLayouts.LABEL_ENTER
         }
-
-        applyConfig()
-        maybeLoadZenz()
-        updateKeyboard()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
@@ -246,6 +290,7 @@ class MozkeyInputMethodService :
     }
 
     override fun onFinishInput() {
+        consumedHardwareKeys.clear()
         abandonComposition(finishInEditor = false)
         super.onFinishInput()
     }
@@ -289,6 +334,33 @@ class MozkeyInputMethodService :
     private fun kanaMode(): KeyboardMode =
         if (prefs.kanaLayout == Prefs.KanaLayout.QWERTY) KeyboardMode.KANA_QWERTY else KeyboardMode.KANA_FLICK
 
+    /** True while a physical keyboard (e.g. Titan 2 Elite) is attached and exposed. */
+    private fun isHardwareKeyboardActive(config: Configuration = resources.configuration): Boolean =
+        config.keyboard != Configuration.KEYBOARD_NOKEYS &&
+            config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+
+    /**
+     * A physical keyboard types romaji as-is, so the session needs the desktop
+     * romaji table instead of a touch layout's flick/QWERTY table.
+     */
+    private fun mozcRequest(config: Configuration = resources.configuration) =
+        if (isHardwareKeyboardActive(config)) MozcMessages.hardwareRequest()
+        else MozcMessages.mobileRequest(prefs.kanaLayout)
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        updateInputViewVisibility(newConfig)
+        // Every configuration change arrives here (dark mode, font scale, ...), but
+        // only docking or undocking the keyboard changes the romaji table. Only then
+        // is the current composition meaningless; anything else must leave it alone.
+        val hardware = isHardwareKeyboardActive(newConfig)
+        if (hardware == hardwareKeyboardActive) return
+        hardwareKeyboardActive = hardware
+        abandonComposition(finishInEditor = true)
+        if (engine.isReady) engine.setRequest(mozcRequest(newConfig))
+        applyConfig()
+    }
+
     private fun applyConfig() {
         val liveConversion = prefs.liveConversion
         val zenzActive = liveConversion && prefs.zenz && zenz.isLoaded
@@ -323,10 +395,11 @@ class MozkeyInputMethodService :
         when (key) {
             Prefs.KEY_KANA_LAYOUT -> {
                 abandonComposition(finishInEditor = true)
-                if (engine.isReady) engine.setRequest(MozcMessages.mobileRequest(prefs.kanaLayout))
+                if (engine.isReady) engine.setRequest(mozcRequest())
                 if (isKanaMode) mode = kanaMode()
                 updateKeyboard()
             }
+            Prefs.KEY_HARDWARE_HIDE_SOFT_KEYBOARD -> updateInputViewVisibility()
             Prefs.KEY_HAPTIC -> keyboardView?.hapticEnabled = prefs.haptic
             // Colors are read when the views are created, so build them again.
             Prefs.KEY_KEYBOARD_THEME, Prefs.KEY_KEY_BORDERS -> setInputView(onCreateInputView())
@@ -342,6 +415,52 @@ class MozkeyInputMethodService :
     }
 
     // ------------------------------------------------------------------- input
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (!handleHardwareKeyDown(event)) return super.onKeyDown(keyCode, event)
+        consumedHardwareKeys.add(keyCode)
+        return true
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        // The key-down went to Mozc or switched the mode, so the app must not see
+        // the matching key-up either.
+        if (consumedHardwareKeys.remove(keyCode)) return true
+        return super.onKeyUp(keyCode, event)
+    }
+
+    /** Routes one physical key event. Returns true when the IME consumed it. */
+    private fun handleHardwareKeyDown(event: KeyEvent): Boolean {
+        // Nothing to compose into, and password fields must never reach the engine.
+        if (currentInputConnection == null || fieldIsPassword) return false
+        val result = HardwareKeyHandler.handle(
+            event,
+            composing = hasComposition || inFlight > 0,
+            isKanaMode = isKanaMode,
+            shortcut = hardwareSwitchShortcut(),
+        )
+        return when (result) {
+            HardwareKeyResult.ToggleMode -> {
+                // A held key must not flip the mode again on every auto-repeat.
+                if (event.repeatCount == 0) {
+                    switchMode(if (isKanaMode) KeyboardMode.ALPHABET else kanaMode())
+                }
+                true
+            }
+            is HardwareKeyResult.SendMozcKey -> {
+                if (!engine.isReady) return false
+                sendMozcKey(result.key, isCharacter = result.isCharacter)
+                true
+            }
+            HardwareKeyResult.PassThrough -> false
+        }
+    }
+
+    private fun hardwareSwitchShortcut(): SwitchShortcut = when (prefs.hardwareSwitchKey) {
+        Prefs.HardwareSwitchKey.SHIFT_SPACE -> SwitchShortcut.SHIFT_SPACE
+        Prefs.HardwareSwitchKey.CTRL_SPACE -> SwitchShortcut.CTRL_SPACE
+        Prefs.HardwareSwitchKey.ALT_SPACE -> SwitchShortcut.ALT_SPACE
+    }
 
     override fun onKey(action: KeyAction) {
         when (action) {
@@ -737,6 +856,27 @@ class MozkeyInputMethodService :
 
     // ---------------------------------------------------------------------- UI
 
+    /**
+     * With a physical keyboard the keys are redundant, so only the candidate bar
+     * stays on screen. The setting lets the keys come back when needed.
+     */
+    private fun updateInputViewVisibility(config: Configuration = resources.configuration) {
+        val hideKeys = isHardwareKeyboardActive(config) && prefs.hardwareHideSoftKeyboard
+        keyboardView?.visibility = if (hideKeys) View.GONE else View.VISIBLE
+        updateModeBadge(config)
+    }
+
+    /** Keeps the candidate bar's mode badge (「あ」/「A」) in sync with the current mode. */
+    private fun updateModeBadge(config: Configuration = resources.configuration) {
+        val bar = candidateBar ?: return
+        val label = if (isKanaMode) "あ" else "A"
+        val visible = isHardwareKeyboardActive(config)
+        if (label == modeBadgeLabel && visible == modeBadgeVisible) return
+        modeBadgeLabel = label
+        modeBadgeVisible = visible
+        bar.setInputModeLabel(label, visible = visible)
+    }
+
     private fun updateKeyboard() {
         val keyboard = keyboardView ?: return
         keyboard.setLayout(KeyboardLayouts.forMode(mode, prefs.showImeSwitchKey))
@@ -745,6 +885,7 @@ class MozkeyInputMethodService :
     }
 
     private fun updateDynamicLabels() {
+        updateModeBadge()
         val keyboard = keyboardView ?: return
         keyboard.setEnterLabel(if (hasComposition) "確定" else enterLabel)
         keyboard.setSpaceLabel(if (hasComposition && isKanaMode) "変換" else null)
