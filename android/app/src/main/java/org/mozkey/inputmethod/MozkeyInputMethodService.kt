@@ -31,6 +31,7 @@ import org.mozc.android.inputmethod.japanese.protobuf.ProtoConfig.Config
 import org.mozkey.inputmethod.engine.Diagnostics
 import org.mozkey.inputmethod.engine.HardwareKeyHandler
 import org.mozkey.inputmethod.engine.HardwareKeyResult
+import org.mozkey.inputmethod.engine.HardwareModifierState
 import org.mozkey.inputmethod.engine.MozcEngine
 import org.mozkey.inputmethod.engine.MozcMessages
 import org.mozkey.inputmethod.engine.PhraseHistory
@@ -108,6 +109,9 @@ class MozkeyInputMethodService :
     /** Physical key codes whose key-down was consumed, so their key-up is swallowed too. */
     private val consumedHardwareKeys = HashSet<Int>()
 
+    /** Pending Alt of the physical keyboard: the editor never sees that modifier. */
+    private val hardwareModifiers = HardwareModifierState()
+
     /** What the candidate bar's mode badge currently shows, to avoid re-creating its drawables. */
     private var modeBadgeLabel: String? = null
     private var modeBadgeVisible = false
@@ -176,7 +180,10 @@ class MozkeyInputMethodService :
             else sendSessionCommand(MozcMessages.submitCandidate(candidate.id))
         }
         // Tapping the mode badge switches kana / alphabet, like the switch shortcut.
-        bar.onModeToggle = { switchMode(if (isKanaMode) KeyboardMode.ALPHABET else kanaMode()) }
+        bar.onModeToggle = {
+            resetHardwareModifiers()
+            switchMode(if (isKanaMode) KeyboardMode.ALPHABET else kanaMode())
+        }
         val barHeight = TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, 44f, resources.displayMetrics
         ).toInt()
@@ -229,6 +236,7 @@ class MozkeyInputMethodService :
         // A physical keyboard can type into a field whose on-screen keyboard is
         // never shown, so the field state is prepared here as well.
         consumedHardwareKeys.clear()
+        resetHardwareModifiers()
         applyEditorInfo(attribute)
         if (restarting) abandonComposition(finishInEditor = false)
         applyConfig()
@@ -283,6 +291,7 @@ class MozkeyInputMethodService :
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        resetHardwareModifiers()
         abandonComposition(finishInEditor = true)
         engine.syncData()
         phraseHistory.flush()
@@ -291,6 +300,7 @@ class MozkeyInputMethodService :
 
     override fun onFinishInput() {
         consumedHardwareKeys.clear()
+        resetHardwareModifiers()
         abandonComposition(finishInEditor = false)
         super.onFinishInput()
     }
@@ -349,6 +359,7 @@ class MozkeyInputMethodService :
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        resetHardwareModifiers()
         updateInputViewVisibility(newConfig)
         // Every configuration change arrives here (dark mode, font scale, ...), but
         // only docking or undocking the keyboard changes the romaji table. Only then
@@ -425,20 +436,40 @@ class MozkeyInputMethodService :
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
         // The key-down went to Mozc or switched the mode, so the app must not see
         // the matching key-up either.
-        if (consumedHardwareKeys.remove(keyCode)) return true
+        if (consumedHardwareKeys.remove(keyCode)) {
+            // An Alt tap only arms the one-shot once the key comes up; a held Alt
+            // ends here, so no one-shot is left behind.
+            HardwareKeyHandler.onAltKeyUp(hardwareModifiers, event)
+            updateInputModeBadge()
+            return true
+        }
         return super.onKeyUp(keyCode, event)
     }
 
     /** Routes one physical key event. Returns true when the IME consumed it. */
     private fun handleHardwareKeyDown(event: KeyEvent): Boolean {
-        // Nothing to compose into, and password fields must never reach the engine.
-        if (currentInputConnection == null || fieldIsPassword) return false
+        // The Alt key itself is always the IME's: it drives the one-shot state and
+        // must never reach the app, which would take it for a shortcut modifier.
+        if (HardwareKeyHandler.onAltKeyDown(hardwareModifiers, event)) {
+            updateInputModeBadge()
+            return true
+        }
+        // Nowhere to type: leave the key to the app, and do not keep an Alt armed
+        // that no keystroke in this field could ever spend.
+        if (currentInputConnection == null) {
+            resetHardwareModifiers()
+            return false
+        }
         val result = HardwareKeyHandler.handle(
-            event,
+            state = hardwareModifiers,
+            event = event,
             composing = hasComposition || inFlight > 0,
             isKanaMode = isKanaMode,
+            fieldIsPassword = fieldIsPassword,
             shortcut = hardwareSwitchShortcut(),
         )
+        // This keystroke may have spent the one-shot, so the badge follows it.
+        updateInputModeBadge()
         return when (result) {
             HardwareKeyResult.ToggleMode -> {
                 // A held key must not flip the mode again on every auto-repeat.
@@ -452,6 +483,11 @@ class MozkeyInputMethodService :
                 sendMozcKey(result.key, isCharacter = result.isCharacter)
                 true
             }
+            is HardwareKeyResult.CommitDirect -> {
+                commitHardwareText(result.text)
+                true
+            }
+            HardwareKeyResult.ConsumeOnly -> true
             HardwareKeyResult.PassThrough -> false
         }
     }
@@ -463,6 +499,9 @@ class MozkeyInputMethodService :
     }
 
     override fun onKey(action: KeyAction) {
+        // Keys tapped on screen spend a one-shot armed on the physical keyboard,
+        // so the next physical key is never an Alt chord by surprise.
+        if (hardwareModifiers.altApplied) resetHardwareModifiers()
         when (action) {
             is KeyAction.MozcChar -> sendMozcKey(MozcMessages.charKey(action.code), isCharacter = true)
             is KeyAction.Text -> commitDirect(action.text)
@@ -545,6 +584,17 @@ class MozkeyInputMethodService :
             shift = ShiftState.OFF
             updateKeyboard()
         }
+    }
+
+    /**
+     * Commits an Alt character from the physical keyboard. The IME consumed the
+     * Alt key-down, so the editor never learned the modifier was held; the mapped
+     * character is inserted here instead of letting the app guess.
+     */
+    private fun commitHardwareText(text: String) {
+        val connection = currentInputConnection ?: return
+        if (hasComposition || inFlight > 0) abandonComposition(finishInEditor = true)
+        connection.commitText(text, 1)
     }
 
     private fun sendMozcKey(key: MozcKeyEvent, isCharacter: Boolean = false) {
@@ -863,18 +913,34 @@ class MozkeyInputMethodService :
     private fun updateInputViewVisibility(config: Configuration = resources.configuration) {
         val hideKeys = isHardwareKeyboardActive(config) && prefs.hardwareHideSoftKeyboard
         keyboardView?.visibility = if (hideKeys) View.GONE else View.VISIBLE
-        updateModeBadge(config)
+        updateInputModeBadge(config)
     }
 
-    /** Keeps the candidate bar's mode badge (「あ」/「A」) in sync with the current mode. */
-    private fun updateModeBadge(config: Configuration = resources.configuration) {
+    /** Forgets a pending one-shot Alt, e.g. when the field or the layout changes. */
+    private fun resetHardwareModifiers() {
+        hardwareModifiers.reset()
+        updateInputModeBadge()
+    }
+
+    /**
+     * Keeps the candidate bar's mode badge (「あ」/「A」) in sync with the input mode
+     * and the Alt modifier: while Alt is held or armed the badge reads 「あ·ALT」/
+     * 「A·ALT」, so a pending one-shot is visible before the next keystroke.
+     */
+    private fun updateInputModeBadge(config: Configuration = resources.configuration) {
         val bar = candidateBar ?: return
-        val label = if (isKanaMode) "あ" else "A"
+        val label = inputModeBadgeLabel()
         val visible = isHardwareKeyboardActive(config)
         if (label == modeBadgeLabel && visible == modeBadgeVisible) return
         modeBadgeLabel = label
         modeBadgeVisible = visible
         bar.setInputModeLabel(label, visible = visible)
+    }
+
+    /** 「あ」 for kana and 「A」 for direct input, marked while Alt applies. */
+    private fun inputModeBadgeLabel(): String {
+        val base = if (isKanaMode) "あ" else "A"
+        return if (hardwareModifiers.altApplied) "${base}·ALT" else base
     }
 
     private fun updateKeyboard() {
@@ -885,7 +951,7 @@ class MozkeyInputMethodService :
     }
 
     private fun updateDynamicLabels() {
-        updateModeBadge()
+        updateInputModeBadge()
         val keyboard = keyboardView ?: return
         keyboard.setEnterLabel(if (hasComposition) "確定" else enterLabel)
         keyboard.setSpaceLabel(if (hasComposition && isKanaMode) "変換" else null)
