@@ -101,6 +101,11 @@ class SettingsActivity : Activity() {
                     getString(R.string.settings_hardware_hide_soft_keyboard_note),
                     prefs.hardwareHideSoftKeyboard,
                 ) { prefs.hardwareHideSoftKeyboard = it },
+                ui.toggleRow(
+                    getString(R.string.settings_hardware_sym_switch),
+                    getString(R.string.settings_hardware_sym_switch_note),
+                    prefs.hardwareSymSwitchesMode,
+                ) { prefs.hardwareSymSwitchesMode = it },
                 switchKeyRow(),
                 ui.block(
                     ui.label(getString(R.string.settings_hardware_switch_key_note), 12.5f, ui.secondary),

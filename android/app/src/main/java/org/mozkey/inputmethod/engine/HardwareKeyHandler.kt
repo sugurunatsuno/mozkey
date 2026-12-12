@@ -129,12 +129,15 @@ object HardwareKeyHandler {
         event: KeyEvent,
         shortcut: SwitchShortcut,
         altActive: Boolean = event.isAltPressed,
+        symSwitchesMode: Boolean = true,
     ): Boolean =
         when (event.keyCode) {
             KeyEvent.KEYCODE_ZENKAKU_HANKAKU,
             KeyEvent.KEYCODE_EISU,
             KeyEvent.KEYCODE_KANA,
             KeyEvent.KEYCODE_LANGUAGE_SWITCH -> true
+            KeyEvent.KEYCODE_SYM ->
+                symSwitchesMode && !event.isCtrlPressed && !event.isMetaPressed
             KeyEvent.KEYCODE_SPACE -> when (shortcut) {
                 SwitchShortcut.SHIFT_SPACE -> event.isShiftPressed
                 SwitchShortcut.CTRL_SPACE -> event.isCtrlPressed
@@ -151,6 +154,7 @@ object HardwareKeyHandler {
         isKanaMode: Boolean,
         fieldIsPassword: Boolean,
         shortcut: SwitchShortcut,
+        symSwitchesMode: Boolean = true,
     ): HardwareKeyResult {
         // The service handles the Alt key itself; keep this defensive branch so a
         // stray event can never be mistaken for a chord.
@@ -166,14 +170,17 @@ object HardwareKeyHandler {
 
         fun done(result: HardwareKeyResult): HardwareKeyResult {
             // Every ordinary key uses up a pending one-shot. A bare modifier is
-            // only preparation for the next key, so it leaves the one-shot armed.
-            if (event.keyCode !in MODIFIER_KEY_CODES) state.markAltUsed()
+            // only preparation for the next key, so it leaves the one-shot armed;
+            // a Sym toggle acts instead, so it spends the one-shot like Space.
+            if (event.keyCode !in MODIFIER_KEY_CODES || result == HardwareKeyResult.ToggleMode) {
+                state.markAltUsed()
+            }
             return result
         }
 
         // A password field is typed through by the app, so only Alt chords are
         // taken from it here; the switch shortcuts must not fire there.
-        if (!fieldIsPassword && isToggleShortcut(event, shortcut, altActive)) {
+        if (!fieldIsPassword && isToggleShortcut(event, shortcut, altActive, symSwitchesMode)) {
             return done(HardwareKeyResult.ToggleMode)
         }
         // Ctrl/Meta chords belong to the app (shortcuts, copy/paste, ...).

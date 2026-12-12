@@ -39,6 +39,8 @@
     <string name="settings_hardware_switch_shift_space">Shift + Space</string>
     <string name="settings_hardware_switch_ctrl_space">Ctrl + Space</string>
     <string name="settings_hardware_switch_alt_space">Alt + Space</string>
+    <string name="settings_hardware_sym_switch">Symキーで日英切替</string>
+    <string name="settings_hardware_sym_switch_note">Symキー単押しでも、かなと英数を切り替えます</string>
 
     <string name="settings_dictionary">辞書</string>
     <string name="settings_dictionary_open">ユーザー辞書</string>

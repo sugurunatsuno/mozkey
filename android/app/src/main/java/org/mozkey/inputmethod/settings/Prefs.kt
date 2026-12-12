@@ -91,6 +91,11 @@ class Prefs(context: Context) {
         }
         set(value) = raw.edit().putString(KEY_HARDWARE_SWITCH_KEY, value.prefValue).apply()
 
+    /** Physical Sym key (e.g. Unihertz Titan) also switches kana / alphabet. */
+    var hardwareSymSwitchesMode: Boolean
+        get() = raw.getBoolean(KEY_HARDWARE_SYM_SWITCHES_MODE, true)
+        set(value) = raw.edit().putBoolean(KEY_HARDWARE_SYM_SWITCHES_MODE, value).apply()
+
     companion object {
         private const val FILE = "mozkey"
         const val KEY_KANA_LAYOUT = "kana_layout"
@@ -103,6 +108,7 @@ class Prefs(context: Context) {
         const val KEY_SHOW_IME_SWITCH_KEY = "show_ime_switch_key"
         const val KEY_HARDWARE_HIDE_SOFT_KEYBOARD = "hardware_hide_soft_keyboard"
         const val KEY_HARDWARE_SWITCH_KEY = "hardware_switch_key"
+        const val KEY_HARDWARE_SYM_SWITCHES_MODE = "hardware_sym_switches_mode"
         const val KEY_KEYBOARD_HEIGHT = "keyboard_height_percent"
         const val KEY_FLICK_PREVIEW = "flick_preview"
         const val KEY_KEYBOARD_THEME = "keyboard_theme"

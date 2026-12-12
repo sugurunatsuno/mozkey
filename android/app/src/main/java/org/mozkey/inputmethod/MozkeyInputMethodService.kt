@@ -467,6 +467,7 @@ class MozkeyInputMethodService :
             isKanaMode = isKanaMode,
             fieldIsPassword = fieldIsPassword,
             shortcut = hardwareSwitchShortcut(),
+            symSwitchesMode = prefs.hardwareSymSwitchesMode,
         )
         // This keystroke may have spent the one-shot, so the badge follows it.
         updateInputModeBadge()
