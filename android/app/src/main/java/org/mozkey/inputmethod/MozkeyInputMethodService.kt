@@ -247,6 +247,7 @@ class MozkeyInputMethodService :
 
     override fun onStartInputView(info: EditorInfo, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        resetHardwareModifiers()
         abandonComposition(finishInEditor = false)
         applyEditorInfo(info)
         applyConfig()

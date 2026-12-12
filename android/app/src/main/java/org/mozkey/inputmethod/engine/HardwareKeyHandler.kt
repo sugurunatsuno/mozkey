@@ -164,9 +164,11 @@ object HardwareKeyHandler {
         }
 
         // A one-shot Alt is not visible in the event, so fold it into the meta
-        // state that key mapping and shortcut matching see.
+        // state that key mapping and shortcut matching see (leave a physical Alt
+        // untouched so right-Alt / AltGr bits stay intact).
         val altActive = state.altApplied || event.isAltPressed
-        val metaState = if (altActive) event.metaState or ALT_META_MASK else event.metaState
+        val metaState =
+            if (altActive && !event.isAltPressed) event.metaState or ALT_META_MASK else event.metaState
 
         fun done(result: HardwareKeyResult): HardwareKeyResult {
             // Every ordinary key uses up a pending one-shot. A bare modifier is
