@@ -186,7 +186,7 @@ object HardwareKeyHandler {
             (ch and KeyCharacterMap.COMBINING_ACCENT) == 0 &&
             !Character.isISOControl(ch)
 
-        if (altActive && printable) {
+        if (altActive && printable && event.keyCode !in SPECIAL_KEY_CODES) {
             // Password fields must never reach the engine, and direct input does
             // not use it, so both commit the mapped character themselves.
             return done(

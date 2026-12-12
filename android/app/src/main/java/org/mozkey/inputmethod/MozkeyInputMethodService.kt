@@ -448,17 +448,17 @@ class MozkeyInputMethodService :
 
     /** Routes one physical key event. Returns true when the IME consumed it. */
     private fun handleHardwareKeyDown(event: KeyEvent): Boolean {
-        // The Alt key itself is always the IME's: it drives the one-shot state and
-        // must never reach the app, which would take it for a shortcut modifier.
-        if (HardwareKeyHandler.onAltKeyDown(hardwareModifiers, event)) {
-            updateInputModeBadge()
-            return true
-        }
-        // Nowhere to type: leave the key to the app, and do not keep an Alt armed
-        // that no keystroke in this field could ever spend.
+        // Nowhere to type: leave the key (including Alt) to the app/system, and
+        // do not arm a one-shot Alt that no keystroke in this field could spend.
         if (currentInputConnection == null) {
             resetHardwareModifiers()
             return false
+        }
+        // The Alt key itself is always the IME's while editing: it drives the
+        // one-shot state and never reaches the editor as a stray modifier.
+        if (HardwareKeyHandler.onAltKeyDown(hardwareModifiers, event)) {
+            updateInputModeBadge()
+            return true
         }
         val result = HardwareKeyHandler.handle(
             state = hardwareModifiers,
