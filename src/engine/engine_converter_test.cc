@@ -38,6 +38,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <optional>
@@ -509,19 +510,90 @@ TEST_F(EngineConverterTest, DeleteOrSuppressCandidateKeepsMeaningsSeparate) {
   EXPECT_TRUE(converter.DeleteOrSuppressCandidate(0));
   Mock::VerifyAndClearExpectations(&mock_converter);
 
-  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 1))
+  // A stale history annotation must not turn a failed history deletion into
+  // suppression. The displayed action remains history deletion.
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 0))
       .WillOnce(Return(false));
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry(_, _)).Times(0);
+  EXPECT_FALSE(converter.DeleteOrSuppressCandidate(0));
+  Mock::VerifyAndClearExpectations(&mock_converter);
+
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 1)).Times(0);
   EXPECT_CALL(*mock_converter, AddSuppressionEntry("こうしょう", "公称"))
       .WillOnce(Return(true));
   EXPECT_TRUE(converter.DeleteOrSuppressCandidate(1));
   Mock::VerifyAndClearExpectations(&mock_converter);
 
-  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 2))
-      .WillOnce(Return(false));
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 2)).Times(0);
   EXPECT_CALL(*mock_converter,
               AddSuppressionEntry("こうしょう", "ユーザー辞書"))
       .WillOnce(Return(true));
   EXPECT_TRUE(converter.DeleteOrSuppressCandidate(2));
+}
+
+TEST_F(EngineConverterTest, CandidateDeleteReproSuppressibleAction) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_key("こうしょう");
+  for (const char* value : {"交渉", "公称"}) {
+    converter::Candidate* candidate = segment->add_candidate();
+    candidate->key = "こうしょう";
+    candidate->content_key = candidate->key;
+    candidate->value = value;
+    candidate->content_value = candidate->value;
+  }
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  composer_->InsertCharacterPreedit("こうしょう");
+  ASSERT_TRUE(converter.Convert(*composer_));
+
+  // The candidate has no history provenance. A suppression action must not
+  // consult or mutate history, even if the lower layer could report success.
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 0))
+      .Times(0);
+  bool suppressed = false;
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("こうしょう", "交渉"))
+      .WillOnce([&](absl::string_view, absl::string_view) {
+        suppressed = true;
+        return true;
+      });
+  ASSERT_TRUE(converter.DeleteOrSuppressCandidate(0));
+  EXPECT_TRUE(suppressed) << "REPRO_SUPPRESSION_ACTION_MISMATCH";
+}
+
+TEST_F(EngineConverterTest, CanonicalEnglishCandidateCanBeHidden) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_key("github");
+  for (const char* value : {"GitHub", "github"}) {
+    converter::Candidate* candidate = segment->add_candidate();
+    candidate->key = "github";
+    candidate->content_key = "github";
+    candidate->value = value;
+    candidate->content_value = value;
+    candidate->attributes |= converter::Attribute::NO_VARIANTS_EXPANSION;
+  }
+
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  composer_->InsertCharacterPreedit("github");
+  ASSERT_TRUE(converter.Convert(*composer_));
+
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 0)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("github", "GitHub"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(converter.DeleteOrSuppressCandidate(0));
+  Mock::VerifyAndClearExpectations(&mock_converter);
+
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 1)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("github", "github"))
+      .WillOnce(Return(true));
+  EXPECT_TRUE(converter.DeleteOrSuppressCandidate(1));
 }
 
 TEST_F(EngineConverterTest,
@@ -543,10 +615,210 @@ TEST_F(EngineConverterTest,
   composer_->InsertCharacterPreedit("ただひとつ");
   ASSERT_TRUE(converter.Convert(*composer_));
 
-  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 0))
-      .WillOnce(Return(false));
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, 0, 0)).Times(0);
   EXPECT_CALL(*mock_converter, AddSuppressionEntry(_, _)).Times(0);
   EXPECT_FALSE(converter.DeleteOrSuppressCandidate(0));
+}
+
+TEST_F(EngineConverterTest, CandidateDeleteLastSuggestionReturnsToComposition) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  AddSegmentWithSingleCandidate(&segments, "あい", "愛");
+  composer_->InsertCharacterPreedit("あい");
+  const std::string composition = composer_->GetStringForPreedit();
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)))
+      .WillOnce(Return(false));
+  ASSERT_TRUE(converter.Suggest(*composer_, Context::default_instance()));
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  ASSERT_EQ(output.candidate_window().candidate_size(), 1);
+  EXPECT_TRUE(
+      output.candidate_window().candidate(0).annotation().suppressible());
+  ASSERT_EQ(output.all_candidate_words().candidates_size(), 1);
+  EXPECT_TRUE(
+      output.all_candidate_words().candidates(0).annotation().suppressible());
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("あい", "愛"))
+      .WillOnce(Return(true));
+  ASSERT_TRUE(converter.DeleteOrSuppressCandidate(0));
+
+  // Exercise the same cancel-and-refresh path as Session::ConvertCancel.
+  EXPECT_CALL(*mock_converter, CancelConversion(_)).Times(2);
+  converter.Cancel();
+  EXPECT_FALSE(converter.Suggest(*composer_, Context::default_instance()));
+  EXPECT_TRUE(converter.CheckState(EngineConverterInterface::COMPOSITION));
+  EXPECT_FALSE(converter.IsActive());
+  EXPECT_EQ(composer_->GetStringForPreedit(), composition);
+  output.Clear();
+  converter.FillOutput(*composer_, &output);
+  EXPECT_FALSE(output.has_candidate_window());
+  EXPECT_FALSE(output.has_all_candidate_words());
+  ASSERT_TRUE(output.has_preedit());
+  ASSERT_EQ(output.preedit().segment_size(), 1);
+  EXPECT_EQ(output.preedit().segment(0).value(), composition);
+  EXPECT_FALSE(output.has_result());
+}
+
+TEST_F(EngineConverterTest,
+       CandidateDeleteLastFocusedSuggestionReturnsToComposition) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  AddSegmentWithSingleCandidate(&segments, "あい", "愛");
+  composer_->InsertCharacterPreedit("あい");
+  const std::string composition = composer_->GetStringForPreedit();
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)))
+      .WillOnce(Return(false));
+  ASSERT_TRUE(converter.Suggest(*composer_, Context::default_instance()));
+  EXPECT_CALL(*mock_converter, FocusSegmentValue(_, 0, 0))
+      .WillOnce(Return(true));
+  ASSERT_TRUE(converter.FocusSuggestionCandidateWithoutPrediction(0));
+  ASSERT_TRUE(converter.CheckState(EngineConverterInterface::PREDICTION));
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  EXPECT_EQ(output.candidate_window().category(), commands::PREDICTION);
+  ASSERT_EQ(output.candidate_window().candidate_size(), 1);
+  EXPECT_TRUE(
+      output.candidate_window().candidate(0).annotation().suppressible());
+  ASSERT_EQ(output.all_candidate_words().candidates_size(), 1);
+  EXPECT_TRUE(
+      output.all_candidate_words().candidates(0).annotation().suppressible());
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("あい", "愛"))
+      .WillOnce(Return(true));
+  ASSERT_TRUE(converter.DeleteOrSuppressCandidate(std::nullopt));
+  EXPECT_CALL(*mock_converter, CancelConversion(_)).Times(2);
+  converter.Cancel();
+  EXPECT_FALSE(converter.Suggest(*composer_, Context::default_instance()));
+  EXPECT_TRUE(converter.CheckState(EngineConverterInterface::COMPOSITION));
+  output.Clear();
+  converter.FillOutput(*composer_, &output);
+  EXPECT_FALSE(output.has_candidate_window());
+  EXPECT_FALSE(output.has_all_candidate_words());
+  ASSERT_TRUE(output.has_preedit());
+  ASSERT_EQ(output.preedit().segment_size(), 1);
+  EXPECT_EQ(output.preedit().segment(0).value(), composition);
+  EXPECT_FALSE(output.has_result());
+}
+
+TEST_F(EngineConverterTest, CandidateDeleteLastZeroQuerySuggestion) {
+  request_->set_zero_query_suggestion(true);
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  AddSegmentWithSingleCandidate(&segments, "あい", "愛");
+  segments.mutable_conversion_segment(0)->set_key("");
+  ASSERT_TRUE(composer_->Empty());
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)))
+      .WillOnce(Return(false));
+  ASSERT_TRUE(converter.Suggest(*composer_, Context::default_instance()));
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  ASSERT_EQ(output.candidate_window().candidate_size(), 1);
+  EXPECT_TRUE(
+      output.candidate_window().candidate(0).annotation().suppressible());
+  EXPECT_CALL(*mock_converter, DeleteCandidateFromHistory(_, _, _)).Times(0);
+  EXPECT_CALL(*mock_converter, AddSuppressionEntry("あい", "愛"))
+      .WillOnce(Return(true));
+  ASSERT_TRUE(converter.DeleteOrSuppressCandidate(0));
+  EXPECT_CALL(*mock_converter, CancelConversion(_)).Times(2);
+  converter.Cancel();
+  EXPECT_FALSE(converter.Suggest(*composer_, Context::default_instance()));
+  EXPECT_TRUE(converter.CheckState(EngineConverterInterface::COMPOSITION));
+  output.Clear();
+  converter.FillOutput(*composer_, &output);
+  EXPECT_FALSE(output.has_candidate_window());
+  EXPECT_FALSE(output.has_all_candidate_words());
+  EXPECT_FALSE(output.has_preedit());
+  EXPECT_FALSE(output.has_result());
+}
+
+TEST_F(EngineConverterTest,
+       CandidateDeleteConversionWithoutCandidatesKeepsComposition) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  composer_->InsertCharacterPreedit("あい");
+  const std::string composition = composer_->GetStringForPreedit();
+  EXPECT_CALL(*mock_converter, StartConversion(_, _)).WillOnce(Return(false));
+  EXPECT_FALSE(converter.Convert(*composer_));
+  EXPECT_TRUE(converter.CheckState(EngineConverterInterface::COMPOSITION));
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  EXPECT_FALSE(output.has_candidate_window());
+  ASSERT_TRUE(output.has_preedit());
+  ASSERT_EQ(output.preedit().segment_size(), 1);
+  EXPECT_EQ(output.preedit().segment(0).value(), composition);
+  EXPECT_FALSE(output.has_result());
+}
+
+TEST_F(EngineConverterTest, SelectedUserDictionarySpansUseAbsoluteOffsets) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  AddSegmentWithSingleCandidate(&segments, "きのう", "昨日");
+  AddSegmentWithSingleCandidate(&segments, "じしょごとじしょご",
+                                 "辞書語と辞書語");
+  converter::Candidate* candidate =
+      segments.mutable_conversion_segment(1)->mutable_candidate(0);
+  candidate->attributes |= converter::Attribute::USER_DICTIONARY;
+  candidate->user_dictionary_spans.push_back(
+      {0, 0, "じしょご", "辞書語", 10, 11});
+  candidate->user_dictionary_spans.push_back(
+      {std::string("じしょごと").size(), std::string("辞書語と").size(),
+       "じしょご", "辞書語", 10, 11});
+  SetSegments(segments, &converter);
+  SetState(EngineConverterInterface::CONVERSION, &converter);
+  std::vector<converter::UserDictionarySpan> spans;
+  ASSERT_TRUE(converter.GetSelectedUserDictionarySpans(&spans));
+  ASSERT_EQ(spans.size(), 2u);
+  EXPECT_EQ(spans[0].key, "じしょご");
+  EXPECT_EQ(spans[0].value, "辞書語");
+  EXPECT_EQ(spans[0].key_offset, std::string("きのう").size());
+  EXPECT_EQ(spans[0].value_offset, std::string("昨日").size());
+  EXPECT_EQ(spans[0].lid, 10);
+  EXPECT_EQ(spans[0].rid, 11);
+  EXPECT_EQ(spans[1].key_offset, std::string("きのうじしょごと").size());
+  EXPECT_EQ(spans[1].value_offset, std::string("昨日辞書語と").size());
+}
+
+TEST_F(EngineConverterTest, SelectedUserDictionarySpansRejectStaleOffsets) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  AddSegmentWithSingleCandidate(&segments, "じしょごとじしょご",
+                                 "辞書語と辞書語");
+  converter::Candidate* candidate =
+      segments.mutable_conversion_segment(0)->mutable_candidate(0);
+  candidate->attributes |= converter::Attribute::USER_DICTIONARY;
+  candidate->user_dictionary_spans.push_back(
+      {0, 0, "じしょご", "辞書語", 10, 11});
+  // A different occurrence remains, but the original span was rewritten.
+  candidate->value = "辞書後と辞書語";
+  candidate->content_value = candidate->value;
+  SetSegments(segments, &converter);
+  SetState(EngineConverterInterface::CONVERSION, &converter);
+  std::vector<converter::UserDictionarySpan> spans;
+  EXPECT_FALSE(converter.GetSelectedUserDictionarySpans(&spans));
+  EXPECT_TRUE(spans.empty());
+  candidate->value = "辞書語と辞書語";
+  candidate->content_value = candidate->value;
+  candidate->user_dictionary_spans[0].key_offset = 1;
+  SetSegments(segments, &converter);
+  EXPECT_FALSE(converter.GetSelectedUserDictionarySpans(&spans));
+  EXPECT_TRUE(spans.empty());
+  // Candidate-level attributes alone do not establish a lexical span.
+  candidate->user_dictionary_spans.clear();
+  SetSegments(segments, &converter);
+  EXPECT_FALSE(converter.GetSelectedUserDictionarySpans(&spans));
+  EXPECT_TRUE(spans.empty());
+  EXPECT_FALSE(converter.GetSelectedUserDictionarySpans(nullptr));
 }
 
 TEST_F(EngineConverterTest, SelectedProperNounSpansUseAbsoluteOffsets) {
@@ -558,7 +830,7 @@ TEST_F(EngineConverterTest, SelectedProperNounSpansUseAbsoluteOffsets) {
   converter::Candidate* candidate =
       segments.mutable_conversion_segment(1)->mutable_candidate(0);
   candidate->proper_noun_spans.push_back(
-      {0, 0, "とうきょう", "東京", {"とうきょう"}});
+      {0, 0, "とうきょう", "東京", {"とうきょう"}, false, true});
 
   SetSegments(segments, &converter);
   SetState(EngineConverterInterface::CONVERSION, &converter);
@@ -567,6 +839,7 @@ TEST_F(EngineConverterTest, SelectedProperNounSpansUseAbsoluteOffsets) {
   ASSERT_EQ(spans.size(), 1);
   EXPECT_EQ(spans[0].key, "とうきょう");
   EXPECT_EQ(spans[0].value, "東京");
+  EXPECT_TRUE(spans[0].is_geographic_name);
   EXPECT_EQ(spans[0].key_offset, std::string("きのう").size());
   EXPECT_EQ(spans[0].value_offset, std::string("昨日").size());
 }
@@ -589,6 +862,144 @@ TEST_F(EngineConverterTest, SelectedProperNounSpansRejectStaleCandidateText) {
   std::vector<converter::ProperNounSpan> spans;
   EXPECT_FALSE(converter.GetSelectedProperNounSpans(&spans));
   EXPECT_TRUE(spans.empty());
+}
+
+
+// Exact candidate-only spellings must not commandeer automatic Japanese live
+// conversion, even when the normal English rewriter placed them at TOP1.
+TEST_F(EngineConverterTest, CandidateOnlyLivePrefersJapaneseButManualKeepsEnglish) {
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_preedit_method(Config::ROMAN);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("ai");
+  rule->set_preferred("AI");
+  rule->set_behavior(Config::EnglishInputException::CANDIDATE_ONLY);
+  table_->InitializeWithRequestAndConfig(*request_, *config_);
+  composer_ = std::make_unique<composer::Composer>(table_, *request_, *config_);
+  for (char ch : std::string("ai")) {
+    commands::KeyEvent key;
+    key.set_key_code(ch);
+    ASSERT_TRUE(composer_->InsertCharacterKeyEvent(key));
+  }
+  ASSERT_EQ(composer_->GetRawString(), "ai");
+  auto backend = std::make_shared<MockConverter>();
+  EngineConverter converter(backend, request_, config_);
+  Segments prepared;
+  Segment* part = prepared.add_segment();
+  part->set_key(composer_->GetQueryForConversion());
+  for (const char* value : {"AI", "ai", "愛"}) {
+    converter::Candidate* candidate = part->add_candidate();
+    candidate->key = part->key();
+    candidate->content_key = candidate->key;
+    candidate->value = value;
+    candidate->content_value = value;
+  }
+  EXPECT_CALL(*backend, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(prepared), Return(true)));
+  ConversionPreferences live = converter.conversion_preferences();
+  live.prevent_candidate_only_english_auto_selection = true;
+  ASSERT_TRUE(converter.Convert(*composer_, Context(), live));
+  Segments live_segments;
+  GetSegments(converter, &live_segments);
+  EXPECT_EQ(live_segments.conversion_segment(0).candidate(0).value, "愛");
+  Mock::VerifyAndClearExpectations(backend.get());
+  converter.Cancel();
+  EXPECT_CALL(*backend, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(prepared), Return(true)));
+  live.prevent_candidate_only_english_auto_selection = false;
+  ASSERT_TRUE(converter.Convert(*composer_, Context(), live));
+  Segments manual_segments;
+  GetSegments(converter, &manual_segments);
+  EXPECT_EQ(manual_segments.conversion_segment(0).candidate(0).value, "AI");
+}
+
+TEST_F(EngineConverterTest,
+       CandidateOnlyLivePrefersJapaneseButManualKeepsEnglishWithInternalSpace) {
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_preedit_method(Config::ROMAN);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("ai");
+  rule->set_preferred("AI Assistant");
+  rule->set_behavior(Config::EnglishInputException::CANDIDATE_ONLY);
+  table_->InitializeWithRequestAndConfig(*request_, *config_);
+  composer_ = std::make_unique<composer::Composer>(table_, *request_, *config_);
+  for (char ch : std::string("ai")) {
+    commands::KeyEvent key;
+    key.set_key_code(ch);
+    ASSERT_TRUE(composer_->InsertCharacterKeyEvent(key));
+  }
+  ASSERT_EQ(composer_->GetRawString(), "ai");
+  auto backend = std::make_shared<MockConverter>();
+  EngineConverter converter(backend, request_, config_);
+  Segments prepared;
+  Segment* part = prepared.add_segment();
+  part->set_key(composer_->GetQueryForConversion());
+  for (const char* value : {"AI Assistant", "ai", "愛"}) {
+    converter::Candidate* candidate = part->add_candidate();
+    candidate->key = part->key();
+    candidate->content_key = candidate->key;
+    candidate->value = value;
+    candidate->content_value = value;
+  }
+  EXPECT_CALL(*backend, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(prepared), Return(true)));
+  ConversionPreferences live = converter.conversion_preferences();
+  live.prevent_candidate_only_english_auto_selection = true;
+  ASSERT_TRUE(converter.Convert(*composer_, Context(), live));
+  Segments live_segments;
+  GetSegments(converter, &live_segments);
+  EXPECT_EQ(live_segments.conversion_segment(0).candidate(0).value, "愛");
+  Mock::VerifyAndClearExpectations(backend.get());
+  converter.Cancel();
+  EXPECT_CALL(*backend, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(prepared), Return(true)));
+  live.prevent_candidate_only_english_auto_selection = false;
+  ASSERT_TRUE(converter.Convert(*composer_, Context(), live));
+  Segments manual_segments;
+  GetSegments(converter, &manual_segments);
+  EXPECT_EQ(manual_segments.conversion_segment(0).candidate(0).value, "AI Assistant");
+}
+
+// The ordinary prediction key can remove the final unresolved consonant in
+// chatgpt. A full exact dictionary trigger must instead use the full key.
+TEST_F(EngineConverterTest, CandidateOnlySuggestPreservesFullRomanQuery) {
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_preedit_method(Config::ROMAN);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("chatgpt");
+  rule->set_preferred("ChatGPT");
+  rule->set_behavior(Config::EnglishInputException::CANDIDATE_ONLY);
+  table_->InitializeWithRequestAndConfig(*request_, *config_);
+  composer_ = std::make_unique<composer::Composer>(table_, *request_, *config_);
+  for (char ch : std::string("chatgpt")) {
+    commands::KeyEvent key;
+    key.set_key_code(ch);
+    ASSERT_TRUE(composer_->InsertCharacterKeyEvent(key));
+  }
+  ASSERT_EQ(composer_->GetRawString(), "chatgpt");
+  const std::string full_key = composer_->GetQueryForConversion();
+  ASSERT_NE(full_key, "chatgpt");
+  auto backend = std::make_shared<MockConverter>();
+  EngineConverter converter(backend, request_, config_);
+  EXPECT_CALL(*backend, StartPrediction(_, _))
+      .WillOnce([&full_key](const ConversionRequest& request,
+                            Segments* segments) {
+        EXPECT_EQ(request.request_type(), ConversionRequest::SUGGESTION);
+        EXPECT_EQ(request.key(), full_key);
+        segments->InitForConvert(request.key());
+        converter::Candidate* candidate =
+            segments->mutable_conversion_segment(0)->add_candidate();
+        candidate->key = std::string(request.key());
+        candidate->content_key = candidate->key;
+        candidate->value = "ChatGPT";
+        candidate->content_value = candidate->value;
+        return true;
+      });
+  ASSERT_TRUE(converter.Suggest(*composer_, Context()));
+  Segments suggested_segments;
+  GetSegments(converter, &suggested_segments);
+  ASSERT_EQ(suggested_segments.conversion_segment(0).candidate(0).value,
+            "ChatGPT");
 }
 
 TEST_F(EngineConverterTest, Convert) {
@@ -646,6 +1057,101 @@ TEST_F(EngineConverterTest, Convert) {
   // Converter should be inactive after submission
   EXPECT_FALSE(converter.IsActive());
   EXPECT_FALSE(IsCandidateListVisible(converter));
+}
+
+TEST_F(EngineConverterTest, PromotePinnedCandidateWithoutReconversion) {
+  request_->set_is_a11y_talkback_enabled(true);
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  composer_->SetPreeditTextForTestOnly("こうしょう");
+  Segments segments;
+  segments.InitForConvert("こうしょう");
+  Segment* segment = segments.mutable_conversion_segment(0);
+  for (const char* text : {"交渉", "考証", "高尚"}) {
+    converter::Candidate* candidate = segment->add_candidate();
+    candidate->key = "こうしょう";
+    candidate->content_key = candidate->key;
+    candidate->value = text;
+    candidate->content_value = candidate->value;
+  }
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  ASSERT_TRUE(converter.Convert(*composer_));
+  ASSERT_TRUE(IsCandidateListVisible(converter));
+  EXPECT_FALSE(converter.CanPinCandidate(1, "こうじょう", "考証"));
+  EXPECT_FALSE(converter.CanPinCandidate(1, "こうしょう", "存在しない候補"));
+  EXPECT_FALSE(converter.CanPinCandidate(-1, "こうしょう", "考証"));
+  EXPECT_FALSE(converter.CanPinCandidate(99, "こうしょう", "考証"));
+  EXPECT_TRUE(converter.CanPinCandidate(1, "こうしょう", "考証"));
+  EXPECT_FALSE(converter.PromotePinnedCandidate(1, "こうじょう", "考証"));
+  EXPECT_FALSE(converter.PromotePinnedCandidate(1, "こうしょう", "存在しない候補"));
+  EXPECT_EQ(GetSegments(converter).conversion_segment(0).candidate(0).value,
+            "交渉");
+
+  ASSERT_TRUE(converter.PromotePinnedCandidate(1, "こうしょう", "考証"));
+  EXPECT_EQ(GetSegments(converter).conversion_segment(0).candidate(0).value,
+            "考証");
+  EXPECT_EQ(GetCandidateList(converter).focused_id(), 0);
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  ASSERT_GT(output.candidate_window().candidate_size(), 0);
+  EXPECT_EQ(output.candidate_window().candidate(0).value(), "考証");
+
+  config_->set_incognito_mode(true);
+  EXPECT_FALSE(converter.CanPinCandidate(1, "こうしょう", "交渉"));
+  EXPECT_FALSE(converter.PromotePinnedCandidate(1, "こうしょう", "交渉"));
+}
+
+TEST_F(EngineConverterTest, PinEligibilityRejectsMetaAndCommandCandidates) {
+  request_->set_is_a11y_talkback_enabled(true);
+  config_->set_use_cascading_window(false);
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  composer_->SetPreeditTextForTestOnly("こうしょう");
+  Segments segments;
+  segments.InitForConvert("こうしょう");
+  Segment* segment = segments.mutable_conversion_segment(0);
+  for (const char* value : {"交渉", "考証", "設定変更"}) {
+    converter::Candidate* candidate = segment->add_candidate();
+    candidate->key = "こうしょう";
+    candidate->content_key = candidate->key;
+    candidate->value = value;
+    candidate->content_value = candidate->value;
+  }
+  segment->mutable_candidate(2)->attributes |=
+      converter::Attribute::COMMAND_CANDIDATE;
+  FillT13Ns(&segments, composer_.get());
+  const std::string meta_value = segment->meta_candidate(0).value;
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  ASSERT_TRUE(converter.Convert(*composer_));
+  ASSERT_TRUE(IsCandidateListVisible(converter));
+  EXPECT_TRUE(converter.CanPinCandidate(0, "こうしょう", "交渉"));
+  EXPECT_TRUE(converter.CanPinCandidate(1, "こうしょう", "考証"));
+  EXPECT_FALSE(converter.CanPinCandidate(2, "こうしょう", "設定変更"));
+  EXPECT_FALSE(converter.CanPinCandidate(-1, "こうしょう", meta_value));
+  EXPECT_FALSE(converter.PromotePinnedCandidate(2, "こうしょう", "設定変更"));
+  EXPECT_FALSE(converter.PromotePinnedCandidate(-1, "こうしょう", meta_value));
+
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  bool saw_regular = false;
+  bool saw_command = false;
+  for (const auto& item : output.candidate_window().candidate()) {
+    if (item.value() == "考証") {
+      EXPECT_TRUE(item.pin_eligible());
+      saw_regular = true;
+    }
+    if (item.value() == "設定変更") {
+      EXPECT_FALSE(item.pin_eligible());
+      saw_command = true;
+    }
+    if (item.id() < 0) EXPECT_FALSE(item.pin_eligible());
+  }
+  EXPECT_TRUE(saw_regular);
+  EXPECT_TRUE(saw_command);
 }
 
 TEST_F(EngineConverterTest, ExplicitZipcodeLiteralPriority) {
@@ -3607,6 +4113,14 @@ TEST(EngineConverterRevertTest, Revert) {
   converter.Revert();
 }
 
+TEST(EngineConverterRevertTest, ConfirmLastCommitLearning) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter);
+  EXPECT_CALL(*mock_converter, DiscardConversionRevertState(_));
+  EXPECT_CALL(*mock_converter, RevertConversion(_)).Times(0);
+  converter.ConfirmLastCommitLearning();
+}
+
 TEST_F(EngineConverterTest, DeleteCandidateFromHistory) {
   auto mock_converter = std::make_shared<MockConverter>();
   EngineConverter converter(mock_converter, request_, config_);
@@ -3893,6 +4407,71 @@ TEST_F(EngineConverterTest, ExecuteCommandCandidate) {
   }
 }
 
+TEST_F(EngineConverterTest, ExecuteLiveCommandCandidates) {
+  using Candidate = converter::Candidate;
+  const Candidate::Command commands_to_test[] = {
+      Candidate::ENABLE_LIVE_CONVERSION,
+      Candidate::DISABLE_LIVE_CONVERSION,
+      Candidate::ENABLE_ZENZ_LIVE_CORRECTION,
+      Candidate::DISABLE_ZENZ_LIVE_CORRECTION,
+  };
+  for (const bool live : {false, true}) {
+    for (const bool zenz : {false, true}) {
+      for (const Candidate::Command command : commands_to_test) {
+        SCOPED_TRACE(::testing::Message()
+                     << "live=" << live << " zenz=" << zenz
+                     << " command=" << command);
+        config_->set_use_live_conversion(live);
+        config_->set_use_zenz_live_correction(zenz);
+        const Config before = *config_;
+        Config expected = before;
+        switch (command) {
+          case Candidate::ENABLE_LIVE_CONVERSION:
+            expected.set_use_live_conversion(true);
+            break;
+          case Candidate::DISABLE_LIVE_CONVERSION:
+            expected.set_use_live_conversion(false);
+            break;
+          case Candidate::ENABLE_ZENZ_LIVE_CORRECTION:
+            expected.set_use_zenz_live_correction(true);
+            break;
+          case Candidate::DISABLE_ZENZ_LIVE_CORRECTION:
+            expected.set_use_zenz_live_correction(false);
+            break;
+          default:
+            FAIL() << "Unexpected command";
+        }
+        auto mock_converter = std::make_shared<MockConverter>();
+        EngineConverter converter(mock_converter, request_, config_);
+        Segments segments;
+        SetAiueo(&segments);
+        SetCommandCandidate(&segments, 0, 0, command);
+        EXPECT_CALL(*mock_converter, StartConversion(_, _))
+            .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+        EXPECT_CALL(*mock_converter, CommitSegmentValue(_, _, _)).Times(0);
+        EXPECT_CALL(*mock_converter, FinishConversion(_, _)).Times(0);
+        composer_->Reset();
+        composer_->InsertCharacterPreedit(kChars_Aiueo);
+        ASSERT_TRUE(converter.Convert(*composer_));
+        commands::Output output;
+        converter.FillOutput(*composer_, &output);
+        EXPECT_FALSE(output.has_config());
+        converter.Commit(*composer_, Context::default_instance());
+        output.Clear();
+        converter.PopOutput(*composer_, &output);
+        EXPECT_FALSE(output.has_result());
+        ASSERT_TRUE(output.has_config());
+        EXPECT_EQ(output.config().SerializeAsString(),
+                  expected.SerializeAsString());
+        EXPECT_EQ(config_->SerializeAsString(), before.SerializeAsString());
+        output.Clear();
+        converter.PopOutput(*composer_, &output);
+        EXPECT_FALSE(output.has_config());
+      }
+    }
+  }
+}
+
 TEST_F(EngineConverterTest, PropagateConfigToRenderer) {
   // Disable information_list_config()
   {
@@ -4163,6 +4742,147 @@ TEST_F(EngineConverterTest, ReconstructHistoryByPrecedingText) {
     context.set_preceding_text(kKey);
     converter.OnStartComposition(context);
   }
+}
+
+TEST_F(EngineConverterTest, ContinuousViewportAfterPredictionExpansion) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  const auto make_segments = [](int count, int moved_last) {
+    Segments segments;
+    Segment* segment = segments.add_segment();
+    segment->set_key(kChars_Aiueo);
+    for (int i = 0; i < count; ++i) {
+      auto* candidate = segment->add_candidate();
+      candidate->key = kChars_Aiueo;
+      candidate->content_key = candidate->key;
+      candidate->value = (moved_last >= 0 ? "expanded" : "suggested") +
+                         std::to_string(i);
+      if (i == moved_last) {
+        candidate->value = "suggested4";
+      }
+      candidate->content_value = candidate->value;
+    }
+    return segments;
+  };
+  const Segments initial = make_segments(5, -1);
+  const Segments expanded = make_segments(20, 12);
+  EXPECT_CALL(*mock_converter, FocusSegmentValue(_, _, _))
+      .WillRepeatedly(Return(true));
+  EXPECT_CALL(*mock_converter, StartPrediction(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(initial), Return(true)));
+  composer_->InsertCharacterPreedit(kChars_Aiueo);
+  ASSERT_TRUE(converter.Suggest(*composer_, Context::default_instance()));
+  EXPECT_CALL(*mock_converter, PrependCandidates(_, _, _))
+      .WillOnce(SetArgPointee<2>(initial));
+  ASSERT_TRUE(converter.Predict(*composer_));
+  for (int i = 0; i < 4; ++i) {
+    converter.CandidateNext(*composer_);
+  }
+  ASSERT_EQ(GetCandidateList(converter).focused_id(), 4);
+  ASSERT_EQ(GetCandidateList(converter).GetVisibleRange(),
+            (std::pair<size_t, size_t>{0, 5}));
+
+  // The old last candidate has moved to id 12. Keep its relative row (4)
+  // across rebuilding, then move to its successor rather than reuse id 4.
+  EXPECT_CALL(*mock_converter, StartPredictionWithPreviousSuggestion(_, _, _))
+      .WillOnce(DoAll(SetArgPointee<2>(expanded), Return(true)));
+  converter.CandidateNext(*composer_);
+  EXPECT_EQ(GetCandidateList(converter).focused_id(), 13);
+  EXPECT_EQ(GetCandidateList(converter).GetVisibleRange(),
+            (std::pair<size_t, size_t>{8, 17}));
+  commands::Output output;
+  converter.FillOutput(*composer_, &output);
+  ASSERT_TRUE(output.has_candidate_window());
+  const auto& window = output.candidate_window();
+  ASSERT_EQ(window.candidate_size(), 9);
+  EXPECT_EQ(window.focused_index(), 13);
+  EXPECT_EQ(window.candidate(0).index(), 8);
+  EXPECT_EQ(window.candidate(4).value(), "suggested4");
+  EXPECT_EQ(window.candidate(5).value(), "expanded13");
+}
+
+TEST_F(EngineConverterTest, ContinuousViewportShortcutAndClone) {
+  auto mock_converter = std::make_shared<MockConverter>();
+  EngineConverter converter(mock_converter, request_, config_);
+  Segments segments;
+  Segment* segment = segments.add_segment();
+  segment->set_key("あいうえお");
+  for (int i = 0; i < 12; ++i) {
+    auto* candidate = segment->add_candidate();
+    candidate->key = "あいうえお";
+    candidate->value = "candidate" + std::to_string(i);
+  }
+  EXPECT_CALL(*mock_converter, StartConversion(_, _))
+      .WillOnce(DoAll(SetArgPointee<1>(segments), Return(true)));
+  composer_->InsertCharacterPreedit("あいうえお");
+  ASSERT_TRUE(converter.Convert(*composer_));
+  ASSERT_EQ(GetCandidateList(converter).size(), 12);
+  for (int i = 0; i < 11; ++i) {
+    converter.CandidateNext(*composer_);
+  }
+  converter.CandidatePrev();
+  converter.CandidatePrev();
+  converter.set_selection_shortcut(config::Config::SHORTCUT_123456789);
+  commands::Output original;
+  converter.FillOutput(*composer_, &original);
+  ASSERT_TRUE(original.has_candidate_window());
+  ASSERT_EQ(original.candidate_window().focused_index(), 9);
+  ASSERT_EQ(original.candidate_window().candidate_size(), 9);
+  ASSERT_EQ(original.candidate_window().candidate(0).index(), 3);
+  ASSERT_EQ(original.candidate_window().candidate(0).annotation().shortcut(),
+            "1");
+  ASSERT_EQ(original.all_candidate_words().candidates_size(), 12);
+
+  std::unique_ptr<EngineConverter> clone(converter.Clone());
+  ASSERT_NE(clone, nullptr);
+  commands::Output cloned;
+  clone->FillOutput(*composer_, &cloned);
+  // Check generated fields directly before comparing the complete payload.
+  // This isolates viewport correctness from the reflection-based test helper.
+  ASSERT_TRUE(cloned.has_candidate_window());
+  const auto& original_window = original.candidate_window();
+  const auto& cloned_window = cloned.candidate_window();
+  ASSERT_TRUE(cloned_window.has_focused_index());
+  EXPECT_EQ(cloned_window.focused_index(), 9);
+  EXPECT_EQ(cloned_window.size(), 12);
+  EXPECT_EQ(cloned_window.page_size(), 9);
+  ASSERT_EQ(cloned_window.candidate_size(), 9);
+  for (int i = 0; i < cloned_window.candidate_size(); ++i) {
+    SCOPED_TRACE(i);
+    const auto& candidate = cloned_window.candidate(i);
+    EXPECT_EQ(candidate.index(), i + 3);
+    ASSERT_TRUE(candidate.has_id());
+    EXPECT_EQ(candidate.id(), i + 3);
+    EXPECT_EQ(candidate.value(), "candidate" + std::to_string(i + 3));
+    ASSERT_TRUE(candidate.has_annotation());
+    EXPECT_EQ(candidate.annotation().shortcut(), std::to_string(i + 1));
+  }
+  // CandidateWindow contains no map fields. Compare its complete serialized
+  // contents, including field presence, nested messages and row order.
+  std::string original_bytes;
+  std::string cloned_bytes;
+  ASSERT_TRUE(original_window.SerializeToString(&original_bytes));
+  ASSERT_TRUE(cloned_window.SerializeToString(&cloned_bytes));
+  EXPECT_EQ(original_bytes, cloned_bytes);
+  // The app-owned TSF list still exposes fixed pages of the flat list.
+  // Candidate 9 is the first item of that page, not viewport row 0 (id 3).
+  EXPECT_TRUE(clone->CandidateMoveToShortcut('1', 9));
+  EXPECT_EQ(GetCandidateList(*clone).focused_id(), 9);
+  EXPECT_FALSE(clone->CandidateMoveToShortcut('4', 9));
+  EXPECT_EQ(GetCandidateList(*clone).focused_id(), 9);
+  // The host-specific choice is per operation and must not leak into the
+  // normal renderer's subsequent shortcut handling.
+  EXPECT_TRUE(clone->CandidateMoveToShortcut('1'));
+  EXPECT_EQ(GetCandidateList(*clone).focused_id(), 3);
+  EXPECT_EQ(GetCandidateList(converter).focused_id(), 9);
+
+  converter.set_selection_shortcut(config::Config::SHORTCUT_ASDFGHJKL);
+  commands::Output alphabet;
+  converter.FillOutput(*composer_, &alphabet);
+  ASSERT_EQ(alphabet.candidate_window().candidate(0).annotation().shortcut(),
+            "a");
+  EXPECT_TRUE(converter.CandidateMoveToShortcut('a'));
+  EXPECT_EQ(GetCandidateList(converter).focused_id(), 3);
 }
 
 // Test whether Request::candidate_page_size is correctly propagated to

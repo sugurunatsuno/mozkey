@@ -39,6 +39,7 @@
 #include <wil/resource.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,8 @@
 #include "base/coordinates.h"
 #include "base/win32/wide_char.h"
 #include "protocol/renderer_style.pb.h"
+#include "renderer/candidate_appearance_metrics.h"
+#include "renderer/win32/candidate_text_alignment.h"
 #include "renderer/win32/win32_dpi_util.h"
 #include "renderer/win32/win32_font_util.h"
 
@@ -280,14 +283,14 @@ namespace {
         // candidate-action instruction slightly smaller so it fits comfortably
         // in the narrow footer.
         if (style.footer_style().has_font_size()) {
-          constexpr double kFooterLabelFontScale = 0.80;
           font.lfHeight = ToDpiScaledFontHeight(
-              style.footer_style().font_size() * kFooterLabelFontScale, dpi);
+              style.footer_style().font_size() *
+                  candidate_appearance::kFooterLabelFontScale,
+              dpi);
         } else {
-          constexpr double kFooterLabelFontScale = 0.80;
           const int scaled_height = static_cast<int>(
               std::lround(static_cast<double>(font.lfHeight) *
-                          kFooterLabelFontScale));
+                          candidate_appearance::kFooterLabelFontScale));
           font.lfHeight =
               (scaled_height == 0) ? (font.lfHeight < 0 ? -1 : 1)
                                    : scaled_height;
@@ -374,8 +377,7 @@ DWORD GetGdiDrawTextStyle(TextRenderer::FONT_TYPE type) {
     case TextRenderer::FONTSET_INFOLIST_CAPTION:
       return DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     case TextRenderer::FONTSET_INFOLIST_TITLE:
-      return DT_LEFT | DT_SINGLELINE | DT_WORDBREAK | DT_EDITCONTROL |
-             DT_NOPREFIX;
+      return DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
     case TextRenderer::FONTSET_INFOLIST_DESCRIPTION:
       return DT_LEFT | DT_WORDBREAK | DT_EDITCONTROL | DT_NOPREFIX;
     case TextRenderer::FONTSET_RUBY:
@@ -468,8 +470,10 @@ class GdiTextRenderer : public TextRenderer {
     {
       const auto previous_font =
           wil::SelectObject(mem_dc_.get(), render_info_[font_type].font.get());
-      ::DrawTextW(mem_dc_.get(), str.data(), str.length(), &rect,
-                  DT_NOPREFIX | DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+      const UINT flags = DT_NOPREFIX | DT_LEFT | DT_WORDBREAK | DT_CALCRECT |
+          ((font_type == FONTSET_INFOLIST_TITLE ||
+            font_type == FONTSET_INFOLIST_DESCRIPTION) ? DT_EDITCONTROL : 0);
+      ::DrawTextW(mem_dc_.get(), str.data(), str.length(), &rect, flags);
     }
     return Size(rect.Width(), rect.Height());
   }
@@ -498,6 +502,9 @@ class GdiTextRenderer : public TextRenderer {
   }
   void RenderTextVerticalWrapped(HDC, std::wstring_view, const Rect&,
                                  FONT_TYPE) const override {}
+  void RenderTextVerticalWrappedViewport(HDC, std::wstring_view,
+                                         const Rect&, int,
+                                         FONT_TYPE) const override {}
   void RenderTextList(HDC dc,
                       const absl::Span<const TextRenderingInfo> display_list,
                       FONT_TYPE font_type) const override {
@@ -633,6 +640,93 @@ class DirectWriteTextRenderer : public TextRenderer {
     OnThemeChanged();
   }
 
+  // Cache by the resolved DirectWrite format, not candidate text or a
+  // transient format pointer (OnThemeChanged recreates the formats).
+  struct OpticalFontKey {
+    std::array<wchar_t, 128> family = {};
+    std::array<wchar_t, LOCALE_NAME_MAX_LENGTH> locale = {};
+    float size = 0.0f;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    uint32_t dpi = 0;
+
+    bool operator==(const OpticalFontKey& other) const {
+      return family == other.family && locale == other.locale &&
+             size == other.size && weight == other.weight &&
+             style == other.style && stretch == other.stretch &&
+             dpi == other.dpi;
+    }
+  };
+
+  struct OpticalCache {
+    OpticalFontKey key;
+    float offset = 0.0f;
+    bool valid = false;
+  };
+
+  float GetHorizontalCandidateTextOffset(FONT_TYPE font_type) const override {
+    if (font_type != FONTSET_SHORTCUT && font_type != FONTSET_CANDIDATE &&
+        font_type != FONTSET_DESCRIPTION) {
+      return 0.0f;
+    }
+    IDWriteTextFormat* format = render_info_[font_type].format_to_render.get();
+    if (format == nullptr) {
+      return 0.0f;
+    }
+    OpticalFontKey key;
+    if (format->GetFontFamilyNameLength() >= key.family.size() ||
+        format->GetLocaleNameLength() >= key.locale.size() ||
+        FAILED(format->GetFontFamilyName(key.family.data(),
+                                         static_cast<UINT32>(key.family.size()))) ||
+        FAILED(format->GetLocaleName(key.locale.data(),
+                                     static_cast<UINT32>(key.locale.size())))) {
+      return 0.0f;
+    }
+    key.size = format->GetFontSize();
+    key.weight = format->GetFontWeight();
+    key.style = format->GetFontStyle();
+    key.stretch = format->GetFontStretch();
+    key.dpi = dpi_;
+    auto& cache = optical_cache_[font_type];
+    if (!cache.valid || !(cache.key == key)) {
+      cache.key = key;
+      cache.offset = MeasureHorizontalCandidateOpticalOffset(format, font_type);
+      cache.valid = true;
+    }
+    return cache.offset;
+  }
+
+  float MeasureHorizontalCandidateOpticalOffset(IDWriteTextFormat* format,
+                                                FONT_TYPE font_type) const {
+    const float em = format->GetFontSize();
+    if (!std::isfinite(em) || em <= 0.0f || em > 4096.0f) {
+      return 0.0f;
+    }
+    // Fixed representative glyphs keep the baseline stable while scrolling.
+    // Do not measure individual candidates or depend on their selection state.
+    const std::wstring_view sample =
+        font_type == FONTSET_SHORTCUT ? L"0123456789"
+                                      : L"\u6c38\u56fd\u3042\u306e\u30a2\u30a4";
+    const float height = em * 3.0f;
+    wil::com_ptr_nothrow<IDWriteTextLayout> layout;
+    if (FAILED(dwrite_factory_->CreateTextLayout(
+            sample.data(), static_cast<UINT32>(sample.size()), format,
+            em * 16.0f, height, layout.put())) ||
+        layout == nullptr ||
+        FAILED(layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)) ||
+        FAILED(layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER))) {
+      return 0.0f;
+    }
+    DWRITE_TEXT_METRICS metrics = {};
+    DWRITE_OVERHANG_METRICS ink = {};
+    if (FAILED(layout->GetMetrics(&metrics)) || metrics.lineCount != 1 ||
+        FAILED(layout->GetOverhangMetrics(&ink))) {
+      return 0.0f;
+    }
+    return CandidateOpticalOffset(ink.top, ink.bottom, height, em);
+  }
+
   // Retrieves the bounding box for a given string.
   Size MeasureString(FONT_TYPE font_type,
                      const std::wstring_view str) const override {
@@ -694,6 +788,27 @@ class DirectWriteTextRenderer : public TextRenderer {
         render_info_[font_type].vertical_wrapped_format.get());
   }
 
+  void RenderTextVerticalWrappedViewport(
+      HDC dc, const std::wstring_view text, const Rect& viewport,
+      int full_layout_width, FONT_TYPE font_type) const override {
+    if (viewport.IsRectEmpty() || full_layout_width <= 0) {
+      return;
+    }
+    if (full_layout_width <= viewport.Width()) {
+      RenderTextVerticalWrapped(dc, text, viewport, font_type);
+      return;
+    }
+    // DWRITE_FLOW_DIRECTION_RIGHT_TO_LEFT: the initial column is near the
+    // right edge of the full layout, and later columns reach its left edge.
+    // Keep the layout's LEFT edge on-screen to expose the newest columns.
+    // BindDC and clipping use viewport, never the oversized layout rectangle.
+    const Rect layout_rect(viewport.Left(), viewport.Top(),
+                           full_layout_width, viewport.Height());
+    RenderTextVerticalWithFormat(
+        dc, text, layout_rect, font_type,
+        render_info_[font_type].vertical_wrapped_format.get(), &viewport);
+  }
+
   void RenderTextList(HDC dc,
                       const absl::Span<const TextRenderingInfo> display_list,
                       FONT_TYPE font_type) const override {
@@ -720,8 +835,10 @@ class DirectWriteTextRenderer : public TextRenderer {
 
   void RenderTextVerticalWithFormat(HDC dc, const std::wstring_view text,
                                     const Rect& rect, FONT_TYPE font_type,
-                                    IDWriteTextFormat* format) const {
-    if (text.empty() || rect.IsRectEmpty() || format == nullptr) {
+                                    IDWriteTextFormat* format,
+                                    const Rect* viewport = nullptr) const {
+    if (text.empty() || rect.IsRectEmpty() || format == nullptr ||
+        (viewport != nullptr && viewport->IsRectEmpty())) {
       return;
     }
     constexpr size_t kMaxTrial = 3;
@@ -731,8 +848,8 @@ class DirectWriteTextRenderer : public TextRenderer {
       if (dc_render_target_ == nullptr) {
         return;
       }
-      const HRESULT hr =
-          RenderTextVerticalImpl(dc, text, rect, font_type, format);
+      const HRESULT hr = RenderTextVerticalImpl(
+          dc, text, rect, font_type, format, viewport);
       if (hr == D2DERR_RECREATE_TARGET && trial < kMaxTrial) {
         dc_render_target_.reset();
         ++trial;
@@ -744,13 +861,15 @@ class DirectWriteTextRenderer : public TextRenderer {
 
   HRESULT RenderTextVerticalImpl(HDC dc, const std::wstring_view text,
                                  const Rect& rect, FONT_TYPE font_type,
-                                 IDWriteTextFormat* format) const {
+                                 IDWriteTextFormat* format,
+                                 const Rect* viewport) const {
     if (format == nullptr) {
       return E_FAIL;
     }
 
-    CRect total_rect(0, 0, std::max(1, rect.Right()),
-                     std::max(1, rect.Bottom()));
+    const Rect& physical_rect = viewport != nullptr ? *viewport : rect;
+    CRect total_rect(0, 0, std::max(1, physical_rect.Right()),
+                     std::max(1, physical_rect.Bottom()));
     HRESULT hr = dc_render_target_->BindDC(dc, &total_rect);
     if (FAILED(hr)) {
       return hr;
@@ -776,10 +895,21 @@ class DirectWriteTextRenderer : public TextRenderer {
         D2D1_DRAW_TEXT_OPTIONS_NONE | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
     dc_render_target_->BeginDraw();
     dc_render_target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    if (viewport != nullptr) {
+      dc_render_target_->PushAxisAlignedClip(
+          D2D1::RectF(static_cast<FLOAT>(viewport->Left()),
+                      static_cast<FLOAT>(viewport->Top()),
+                      static_cast<FLOAT>(viewport->Right()),
+                      static_cast<FLOAT>(viewport->Bottom())),
+          D2D1_ANTIALIAS_MODE_ALIASED);
+    }
     dc_render_target_->DrawTextLayout(
         D2D1::Point2F(static_cast<FLOAT>(rect.Left()),
                       static_cast<FLOAT>(rect.Top())),
         layout.get(), brush.get(), option);
+    if (viewport != nullptr) {
+      dc_render_target_->PopAxisAlignedClip();
+    }
     return dc_render_target_->EndDraw();
   }
 
@@ -1054,6 +1184,7 @@ class DirectWriteTextRenderer : public TextRenderer {
   wil::com_ptr_nothrow<IDWriteFactory> dwrite_factory_;
   mutable wil::com_ptr_nothrow<ID2D1DCRenderTarget> dc_render_target_;
   wil::com_ptr_nothrow<IDWriteGdiInterop> dwrite_interop_;
+  mutable OpticalCache optical_cache_[FONTSET_DESCRIPTION + 1];
   std::vector<RenderInfo> render_info_;
   uint32_t dpi_;
   RendererStyleHandler::RendererStyleType style_type_;

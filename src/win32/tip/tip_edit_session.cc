@@ -46,6 +46,7 @@
 #include "client/client_interface.h"
 #include "protocol/candidate_window.pb.h"
 #include "protocol/commands.pb.h"
+#include "renderer/pin_callback_token.h"
 #include "win32/base/conversion_mode_util.h"
 #include "win32/base/deleter.h"
 #include "win32/base/input_state.h"
@@ -130,10 +131,12 @@ class AsyncSetFocusEditSessionImpl final
  public:
   AsyncSetFocusEditSessionImpl(
       wil::com_ptr_nothrow<TipTextService> text_service,
-      wil::com_ptr_nothrow<ITfContext> context, const int32_t focus_revision)
+      wil::com_ptr_nothrow<ITfContext> context, const int32_t focus_revision,
+      bool refresh_display_compatibility)
       : text_service_(std::move(text_service)),
         context_(std::move(context)),
-        focus_revision_(focus_revision) {}
+        focus_revision_(focus_revision),
+        refresh_display_compatibility_(refresh_display_compatibility) {}
 
   // The ITfEditSession interface method.
   // This function is called back by the TSF thread manager when an edit
@@ -155,9 +158,11 @@ class AsyncSetFocusEditSessionImpl final
             context_.get(), read_cookie, &selection_range, &active_sel_end))) {
       TipRangeUtil::GetInputScopes(selection_range.get(), read_cookie,
                                    &input_scopes);
-      TipEditSessionImpl::PrewarmGeckoDisplayCompatibility(
-          text_service_.get(), context_.get(), selection_range.get(),
-          read_cookie);
+      if (refresh_display_compatibility_) {
+        TipEditSessionImpl::PrewarmGeckoDisplayCompatibility(
+            text_service_.get(), context_.get(), selection_range.get(),
+            read_cookie);
+      }
     }
     ITfThreadMgr* thread_manager = text_service_->GetThreadManager();
     DWORD system_input_mode = 0;
@@ -165,9 +170,12 @@ class AsyncSetFocusEditSessionImpl final
             thread_manager, text_service_->GetClientID(), &system_input_mode)) {
       return E_FAIL;
     }
-    const auto action = thread_context->GetInputModeManager()->OnSetFocus(
+    auto* input_mode_manager = thread_context->GetInputModeManager();
+    const auto action = input_mode_manager->OnSetFocus(
         TipStatus::IsOpen(thread_manager), system_input_mode, input_scopes);
-    if (action == TipInputModeManager::kUpdateUI) {
+    input_mode_manager->MarkFocusIndicatorReady();
+    if (action == TipInputModeManager::kUpdateUI ||
+        input_mode_manager->HasReadyFocusIndicatorRequest(::GetTickCount64())) {
       TipEditSessionImpl::UpdateUI(text_service_.get(), context_.get(),
                                    read_cookie);
     }
@@ -178,6 +186,7 @@ class AsyncSetFocusEditSessionImpl final
   wil::com_ptr_nothrow<TipTextService> text_service_;
   wil::com_ptr_nothrow<ITfContext> context_;
   const int32_t focus_revision_;
+  const bool refresh_display_compatibility_;
 };
 
 bool OnUpdateOnOffModeAsync(TipTextService* text_service, ITfContext* context,
@@ -823,11 +832,14 @@ bool TipEditSession::OnLayoutChangedAsync(TipTextService* text_service,
 }
 
 bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
-                                     ITfDocumentMgr* document_manager) {
+                                     ITfDocumentMgr* document_manager,
+                                     bool refresh_display_compatibility) {
   // This does not touch TSF text and can run before the asynchronous read edit
   // session. It prevents a previous context's dynamic display background from
   // remaining active during the focus handoff.
-  TipEditSessionImpl::ResetGeckoDisplayCompatibility();
+  if (refresh_display_compatibility) {
+    TipEditSessionImpl::ResetGeckoDisplayCompatibility();
+  }
 
   if (text_service == nullptr) {
     return false;
@@ -846,10 +858,12 @@ bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
   // synchronously, before the asynchronous edit session can race with the
   // first real composition. The later prewarm callback may only populate an
   // empty/retryable cache; it must never clear a sample created by typing.
-  if (TipPrivateContext* private_context =
-          text_service->GetPrivateContext(context.get());
-      private_context != nullptr) {
-    private_context->ClearPendingRomanDisplayColors();
+  if (refresh_display_compatibility) {
+    if (TipPrivateContext* private_context =
+            text_service->GetPrivateContext(context.get());
+        private_context != nullptr) {
+      private_context->ClearPendingRomanDisplayColors();
+    }
   }
 
   TipThreadContext* thread_context = text_service->GetThreadContext();
@@ -862,7 +876,7 @@ bool TipEditSession::OnSetFocusAsync(TipTextService* text_service,
   // So we need to ensure that AddRef/Release should be called at least once
   // per object.
   auto edit_session = MakeComPtr<AsyncSetFocusEditSessionImpl>(
-      text_service, context, focus_revision);
+      text_service, context, focus_revision, refresh_display_compatibility);
 
   HRESULT edit_session_result = S_OK;
   const HRESULT hr = context->RequestEditSession(
@@ -927,8 +941,63 @@ bool TipEditSession::OnOpenCloseChangedAsync(TipTextService* text_service) {
 bool TipEditSession::OnRendererCallbackAsync(TipTextService* text_service,
                                              ITfContext* context, WPARAM wparam,
                                              LPARAM lparam) {
-  const CommandType type = static_cast<CommandType>(wparam);
+  // The low byte holds the command type for both legacy callbacks and the
+  // fingerprint-bearing pin callbacks. WPARAM/LPARAM are 32-bit in x86 TIPs.
+  const CommandType type = static_cast<CommandType>(
+      static_cast<uint32_t>(wparam) & 0xFFU);
   switch (type) {
+    case SessionCommand::PIN_CANDIDATE:
+    case SessionCommand::UNPIN_CANDIDATE: {
+      const TipPrivateContext* private_context =
+          text_service->GetPrivateContext(context);
+      if (private_context == nullptr) {
+        return false;
+      }
+      // Never use an ID alone to identify a pin. The renderer's 56-bit
+      // fingerprint must match one unique candidate in this text context's
+      // latest visible conversion snapshot. Then Session independently
+      // validates the exact reading, ID, value and current conversion state.
+      const Output& snapshot = private_context->last_output();
+      if (!snapshot.has_candidate_window()) {
+        return false;
+      }
+      const CandidateWindow& window = snapshot.candidate_window();
+      if (window.category() != commands::CONVERSION ||
+          !window.has_pin_reading() || window.pin_reading().empty()) {
+        return false;
+      }
+      const renderer::PinCallbackMessage payload = {
+          static_cast<uint32_t>(wparam),
+          static_cast<uint32_t>(lparam),
+      };
+      const Candidate* matched = nullptr;
+      for (const auto& candidate : window.candidate()) {
+        if (!candidate.has_id() || candidate.value().empty() ||
+            candidate.pinned() !=
+                (type == SessionCommand::UNPIN_CANDIDATE)) {
+          continue;
+        }
+        if (!renderer::MatchesPinCallback(
+                payload, static_cast<uint32_t>(type), candidate.id(),
+                window.pin_reading(), candidate.value())) {
+          continue;
+        }
+        if (matched != nullptr) {
+          // Ambiguous identity; do not pin an arbitrary candidate.
+          return false;
+        }
+        matched = &candidate;
+      }
+      if (matched == nullptr) {
+        return false;
+      }
+      SessionCommand action;
+      action.set_type(type);
+      action.set_id(matched->id());
+      action.set_pin_reading(window.pin_reading());
+      action.set_text(matched->value());
+      return OnSessionCommandAsync(text_service, context, action);
+    }
     case SessionCommand::HIGHLIGHT_CANDIDATE:
     case SessionCommand::SELECT_CANDIDATE:
     case SessionCommand::SUBMIT_CANDIDATE: {

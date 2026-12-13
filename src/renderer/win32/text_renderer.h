@@ -119,6 +119,12 @@ class TextRenderer {
                                             std::wstring_view str,
                                             int height) const = 0;
 
+  // Stable optical correction for horizontal conversion candidate text only.
+  // Other callers and compatibility renderers retain their existing layout.
+  virtual float GetHorizontalCandidateTextOffset(FONT_TYPE /*font_type*/) const {
+    return 0.0f;
+  }
+
   // Renders the given |text|.
   virtual void RenderText(HDC dc, std::wstring_view text, const Rect& rect,
                           FONT_TYPE font_type) const = 0;
@@ -128,6 +134,13 @@ class TextRenderer {
   virtual void RenderTextVerticalWrapped(HDC dc, std::wstring_view text,
                                          const Rect& rect,
                                          FONT_TYPE font_type) const = 0;
+  // Full native vertical layout, clipped to a smaller visible rectangle.
+  // Right-to-left columns leave the latest reading at the layout's left edge.
+  // full_layout_width comes from MeasureStringVerticalWrapped using the same
+  // height, so this method never slices a UTF-16 character/grapheme.
+  virtual void RenderTextVerticalWrappedViewport(
+      HDC dc, std::wstring_view text, const Rect& viewport,
+      int full_layout_width, FONT_TYPE font_type) const = 0;
   virtual void RenderTextList(HDC dc,
                               absl::Span<const TextRenderingInfo> display_list,
                               FONT_TYPE font_type) const = 0;

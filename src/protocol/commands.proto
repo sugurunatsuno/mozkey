@@ -471,6 +471,10 @@ message SessionCommand {
     // Continue an interrupted user keymap macro after a client callback or
     // a bounded timer. Requires command_sequence_generation to reject stales.
     RESUME_COMMAND_SEQUENCE = 31;
+
+    // Explicit user preference; does not commit a candidate.
+    PIN_CANDIDATE = 32;
+    UNPIN_CANDIDATE = 33;
   }
   required CommandType type = 1;
 
@@ -515,6 +519,8 @@ message SessionCommand {
   // Reading at the time when the delayed live conversion was scheduled.
   optional string live_conversion_key = 13;
   optional uint32 command_sequence_generation = 14;
+  // Exact reading captured by the renderer to reject stale candidate IDs.
+  optional string pin_reading = 15;
 }
 
 message Context {
@@ -545,6 +551,16 @@ message Context {
   // platform. Existing personalization may still be read, but text from this
   // context must not be persisted as new personalization.
   optional bool is_private_input = 1004 [default = false];
+
+  // One-shot Windows typing feedback request. Never persisted, replayed, or
+  // passed through to the conversion engine. Absent means no request.
+  optional bool request_typing_sound = 1005 [default = false];
+
+  // Per-key presentation information from a client whose candidate UI is
+  // owned by the application. Such a UI exposes all_candidate_words as a
+  // flat, fixed-page list. Zero/absent selects the normal sliding viewport.
+  // This is not a persistent preference or a conversion/learning parameter.
+  optional uint32 app_owned_candidate_page_size = 1006 [default = 0];
 
   // If this is true, suggestion feature is disabled regardless the
   // configuration.  If this is false, suggestion feature is followed
@@ -601,6 +617,10 @@ message Capability {
   }
   optional TextDeletionCapabilityType text_deletion = 1
       [default = NO_TEXT_DELETION_CAPABILITY];
+
+  // Session creation only: use ordinary conversion in dictionary editing
+  // tools without modifying the user's global configuration.
+  optional bool suppress_live_conversion = 2 [default = false];
 }
 
 // Next ID: 158
@@ -1102,6 +1122,32 @@ message UserHistoryData {
   optional string value = 2;
 }
 
+// Local, read-only dictionary word-cost inspection request.
+message DictionaryCostLookupRequest {
+  optional string reading = 1;
+  optional uint32 max_entries_per_source = 2 [default = 128];
+}
+
+message DictionaryCostEntry {
+  enum Source {
+    SYSTEM = 0;
+    USER = 1;
+  }
+  optional Source source = 1;
+  optional string reading = 2;
+  optional string value = 3;
+  optional int32 cost = 4;
+  optional uint32 lid = 5;
+  optional uint32 rid = 6;
+  optional uint32 attributes = 7;
+}
+
+message DictionaryCostLookupResult {
+  repeated DictionaryCostEntry entries = 1;
+  optional bool system_truncated = 2;
+  optional bool user_truncated = 3;
+}
+
 message Input {
   enum CommandType {
     NONE = 0;
@@ -1193,10 +1239,16 @@ message Input {
     // Add a specific entry to the user history storage.
     ADD_USER_HISTORY = 32;
 
+    // Read-only dictionary metadata query for the native cost editor.
+    LOOKUP_DICTIONARY_COST_ENTRIES = 33;
+
+    // Atomically compare the current config and save the requested config.
+    COMPARE_AND_SET_CONFIG = 34;
+
     // Number of commands.
     // When new command is added, the command should use below number
     // and NUM_OF_COMMANDS should be incremented.
-    NUM_OF_COMMANDS = 33;
+    NUM_OF_COMMANDS = 35;
   }
   required CommandType type = 1;
 
@@ -1277,6 +1329,11 @@ message Input {
 
   optional UserHistoryData user_history_data = 18;
 
+  optional DictionaryCostLookupRequest dictionary_cost_lookup_request = 19;
+
+  // Required for COMPARE_AND_SET_CONFIG. Full server snapshot, not UI state.
+  optional mozc.config.Config expected_config = 20;
+
   reserved 16;  // deprecated check_spelling_request
 }
 
@@ -1354,6 +1411,12 @@ message Preedit {
     // do not support a dedicated appearance can safely ignore this field and
     // continue to render the segment according to |annotation|.
     optional bool is_pending_roman = 7 [default = false];
+
+    // Presentation provenance for a retained ordinary Mozc live clause.
+    // A pending preview can contain both previously converted clauses and
+    // newly composed text. This flag does not imply focus, commit or a
+    // transliteration scope, and is not set on a synthetic Zenz correction.
+    optional bool is_stable_mozc_clause = 8 [default = false];
   }
 
   // The position of the first segment whose annotation is 'HIGHLIGHT'. Not set
@@ -1368,6 +1431,17 @@ message Preedit {
   // types another key or SessionCommand::STOP_KEY_TOGGLING is
   // received.
   optional bool is_toggleable = 4 [default = false];
+
+  // Presentation-only scope of script conversion for materialized conversion.
+  // Unspecified means no materialized-conversion scope. A pending preview
+  // may still style retained clauses using Segment.is_stable_mozc_clause.
+  enum TransliterationScope {
+    TRANSLITERATION_SCOPE_UNSPECIFIED = 0;
+    TRANSLITERATION_SCOPE_WHOLE = 1;
+    TRANSLITERATION_SCOPE_FOCUSED = 2;
+  }
+  optional TransliterationScope transliteration_scope = 5
+      [default = TRANSLITERATION_SCOPE_UNSPECIFIED];
 }
 
 message Status {
@@ -1417,7 +1491,7 @@ message DeletionRange {
   optional int32 length = 2;
 }
 
-// Next ID: 33
+// Next ID: 36
 message Output {
   optional uint64 id = 1 [jstype = JS_STRING];
 
@@ -1535,6 +1609,22 @@ message Output {
   // must bound the text eventually written to Context::zenz_*_text.
   optional uint32 zenz_preceding_text_request_length = 1001 [default = 0];
   optional uint32 zenz_following_text_request_length = 1002 [default = 0];
+
+  // Raw dictionary entries. No user data is sent to a remote service.
+  optional DictionaryCostLookupResult dictionary_cost_lookup_result = 34;
+
+  // Explicit acknowledgement; absent on older servers. On success, config
+  // contains the exact committed (or unchanged) server snapshot. For legacy
+  // SET_CONFIG and input commands, failure means persistence failed; config
+  // may contain a runtime-only update. Conditional saves never publish on failure.
+  enum ConfigUpdateResult {
+    CONFIG_UPDATE_FAILED = 0;
+    CONFIG_UPDATE_SUCCESS = 1;
+    CONFIG_UPDATE_CONFLICT = 2;
+    // Client could not verify the outcome. Never retry as an unconditional save.
+    CONFIG_UPDATE_UNKNOWN = 3;
+  }
+  optional ConfigUpdateResult config_update_result = 35;
 
   reserved 19;  // Deprecated storage_entry
   reserved 20;  // Deprecated cloud_sync_status

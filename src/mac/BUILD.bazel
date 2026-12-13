@@ -98,6 +98,7 @@ mozc_macos_application(
             "//gui/config_dialog:config_dialog_macos": "Resources",
             "//gui/dictionary_tool:dictionary_tool_macos": "Resources",
             "//gui/error_message_dialog:error_message_dialog_macos": "Resources",
+            "//gui/tool:dictionary_cost_inspector_macos": "Resources",
             "//gui/tool:mozc_prelauncher_macos": "Resources",
             "//gui/word_register_dialog:word_register_dialog_macos": "Resources",
             "//mac/installer/zenz_runtime:apache_license": "Resources/ZenzRuntime",
@@ -186,6 +187,21 @@ mozc_cc_test(
 )
 
 mozc_objc_library(
+    name = "typing_sound",
+    srcs = ["typing_sound.mm"],
+    hdrs = ["typing_sound.h"],
+    sdk_frameworks = [
+        "AVFoundation",
+        "Carbon",
+        "Foundation",
+    ],
+    visibility = ["//gui/config_dialog:__pkg__"],
+    deps = [
+        "//typing_sound:core",
+    ],
+)
+
+mozc_objc_library(
     name = "mozc_imk_input_controller",
     srcs = ["mozc_imk_input_controller.mm"],
     hdrs = ["mozc_imk_input_controller.h"],
@@ -203,6 +219,7 @@ mozc_objc_library(
         ":common",
         ":keycode_map",
         ":renderer_receiver",
+        ":typing_sound",
         ":zenz_context_acquisition",
         "//base:const",
         "//base:process",

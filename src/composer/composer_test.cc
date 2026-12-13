@@ -854,6 +854,44 @@ TEST_F(ComposerTest, InsertCharacterKeyEventWithoutKeyCode) {
   EXPECT_EQ(transliterations[transliteration::HALF_ASCII], kYama);
 }
 
+TEST_F(ComposerTest, InsertCharacterKeyEventWithoutKeyCodeAndModifiers) {
+  table_->AddRule("a", "あ", "");
+
+  // Non-SHIFT modifier without key_code (e.g. TEXT_INPUT + CAPS) must not
+  // read past the end of modifier_keys.
+  {
+    commands::KeyEvent key;
+    key.set_special_key(commands::KeyEvent::TEXT_INPUT);
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    composer_->InsertCharacterKeyEvent(key);
+    EXPECT_TRUE(composer_->Empty());
+  }
+
+  // key_string without key_code and with CAPS modifier inserts the string
+  // safely.
+  {
+    commands::KeyEvent key;
+    key.set_key_string(kYama);
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    EXPECT_TRUE(composer_->InsertCharacterKeyEvent(key));
+    EXPECT_EQ(composer_->GetStringForPreedit(), kYama);
+  }
+
+  // SHIFT after another modifier reverts input mode to comeback_input_mode_.
+  composer_->Reset();
+  ASSERT_TRUE(InsertKeyWithMode("a", commands::HIRAGANA, composer_.get()));
+  ASSERT_TRUE(InsertKeyWithMode("I", commands::HIRAGANA, composer_.get()));
+  ASSERT_EQ(composer_->GetInputMode(), transliteration::HALF_ASCII);
+
+  {
+    commands::KeyEvent key;
+    key.add_modifier_keys(commands::KeyEvent::CAPS);
+    key.add_modifier_keys(commands::KeyEvent::SHIFT);
+    EXPECT_TRUE(composer_->InsertCharacterKeyEvent(key));
+    EXPECT_EQ(composer_->GetInputMode(), transliteration::HIRAGANA);
+  }
+}
+
 TEST_F(ComposerTest, InsertCharacterKeyEventWithAsIs) {
   commands::KeyEvent key;
   table_->AddRule("a", "あ", "");
@@ -1457,6 +1495,99 @@ TEST_F(ComposerTest, AutoSwitchCompositionModeEnabled) {
     composer_->Reset();
     EXPECT_EQ(composer_->GetInputMode(), transliteration::HIRAGANA);
   }
+}
+
+TEST_F(ComposerTest, UserDefinedEnglishExceptionExactAndContext) {
+  config_->set_preedit_method(Config::ROMAN);
+  config_->set_auto_switch_composition_mode(false);
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_shift_key_mode_switch(Config::OFF);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("github");
+  rule->set_preferred("GitHub");
+  ASSERT_TRUE(table_->InitializeWithRequestAndConfig(*request_, *config_));
+  for (char c : std::string("github")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetStringForPreedit(), "github");
+  EXPECT_EQ(composer_->GetInputMode(), transliteration::HIRAGANA);
+  // The old Mozc auto-switch is off, but the explicit override still works.
+  composer_->Reset();
+  for (char c : std::string("korehagithubdesu")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetStringForPreedit(), "これはgithubです");
+}
+
+TEST_F(ComposerTest, UserDefinedEnglishExceptionDefaultOff) {
+  config_->set_preedit_method(Config::ROMAN);
+  config_->set_auto_switch_composition_mode(false);
+  config_->set_shift_key_mode_switch(Config::OFF);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("github");
+  rule->set_preferred("GitHub");
+  ASSERT_TRUE(table_->InitializeWithRequestAndConfig(*request_, *config_));
+  for (char c : std::string("github")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetOutputMode(), transliteration::HIRAGANA);
+}
+
+TEST_F(ComposerTest, UserDefinedEnglishExceptionCustomRomanWinsByOptIn) {
+  config_->set_preedit_method(Config::ROMAN);
+  config_->set_auto_switch_composition_mode(false);
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_shift_key_mode_switch(Config::OFF);
+  config_->set_custom_roman_table(
+      "th\tとは\t\tDisplayAmbiguousResult\nthu\tてゅ\n");
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("github");
+  rule->set_preferred("GitHub");
+  ASSERT_TRUE(table_->InitializeWithRequestAndConfig(*request_, *config_));
+  for (char c : std::string("github")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetStringForPreedit(), "github");
+  EXPECT_EQ(composer_->GetOutputMode(), transliteration::HALF_ASCII);
+
+  composer_->Reset();
+  composer_->SuppressLanguageAwareRawInput();
+  for (char c : std::string("github")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetOutputMode(), transliteration::HIRAGANA);
+}
+
+TEST_F(ComposerTest, UserDefinedCandidateOnlyDoesNotChangePreedit) {
+  config_->set_preedit_method(Config::ROMAN);
+  config_->set_auto_switch_composition_mode(false);
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_shift_key_mode_switch(Config::OFF);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("github");
+  rule->set_preferred("GitHub");
+  rule->set_behavior(Config::EnglishInputException::CANDIDATE_ONLY);
+  ASSERT_TRUE(table_->InitializeWithRequestAndConfig(*request_, *config_));
+  for (char c : std::string("github")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetOutputMode(), transliteration::HIRAGANA);
+}
+
+TEST_F(ComposerTest, CandidateOnlyOverridesLegacyGoogleSwitch) {
+  config_->set_preedit_method(Config::ROMAN);
+  config_->set_auto_switch_composition_mode(true);
+  config_->set_enable_english_input_exceptions(true);
+  config_->set_shift_key_mode_switch(Config::OFF);
+  auto* rule = config_->add_english_input_exceptions();
+  rule->set_input("google");
+  rule->set_preferred("Google");
+  rule->set_behavior(Config::EnglishInputException::CANDIDATE_ONLY);
+  ASSERT_TRUE(table_->InitializeWithRequestAndConfig(*request_, *config_));
+  for (char c : std::string("google")) {
+    ASSERT_TRUE(InsertKey(std::string(1, c), composer_.get()));
+  }
+  EXPECT_EQ(composer_->GetOutputMode(), transliteration::HIRAGANA);
 }
 
 TEST_F(ComposerTest, AutoSwitchCompositionModeDisabled) {

@@ -38,7 +38,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -51,8 +54,12 @@
 #include "protocol/candidate_window.pb.h"
 #include "protocol/renderer_command.pb.h"
 #include "protocol/renderer_style.pb.h"
+#include "renderer/candidate_appearance_metrics.h"
 #include "renderer/renderer_style_handler.h"
 #include "renderer/table_layout.h"
+#include "renderer/win32/candidate_selection_layout.h"
+#include "renderer/win32/candidate_text_alignment.h"
+#include "renderer/win32/candidate_window_chrome_layout.h"
 #include "renderer/win32/resource.h"
 #include "renderer/win32/text_renderer.h"
 #include "renderer/win32/vertical_candidate_layout.h"
@@ -78,24 +85,141 @@ constexpr int kVerticalValueDescriptionGap = 12;
 constexpr int kVerticalSuggestionCardVerticalPadding = 4;
 constexpr int kVerticalSuggestionShortcutBodyGap = 3;
 constexpr int kVerticalSuggestionValueDescriptionGap = 7;
-// DrawInformationIcon places the top of a vertical information marker 6 DIP
-// above the candidate bottom. Reserve one additional DIP between text and the
-// marker. This matters for PARTIAL_PREDICTION: it runs prediction-capable
-// rewriters but is presented as the compact SUGGESTION category.
-constexpr int kVerticalInformationMarkerTailReserve = 7;
-
-// DPI-invariant layout size constants in pixel unit.
+constexpr int kLegacyVerticalInformationMarkerTailReserve = 7;
 constexpr int kWindowBorder = 1;
-constexpr int kFooterSeparatorHeight = 1;
 constexpr int kRowRectPadding = 4;
+
+using candidate_appearance::kInformationMarkerThickness;
+using candidate_appearance::kInformationMarkerTrailingGap;
+using candidate_appearance::kInformationMarkerTextGap;
+using candidate_appearance::kInformationMarkerCrossInset;
+using candidate_appearance::kFooterSeparatorHeight;
+using candidate_appearance::kHorizontalConversionPadding;
+using candidate_appearance::kBodyEdgePadding;
+using candidate_appearance::kCompactBodyEdgePadding;
+using candidate_appearance::kFooterHorizontalPadding;
+using candidate_appearance::kFooterVerticalPadding;
+using candidate_appearance::kScrollbarInset;
+using candidate_appearance::kScrollbarExtraWidth;
+using candidate_appearance::kScrollbarMinimumVisibleWidth;
+using candidate_appearance::kFrameContrast;
+using candidate_appearance::kFooterSeparatorContrast;
+using candidate_appearance::kScrollbarThumbContrast;
+using candidate_appearance::kAccentGutter;
+using candidate_appearance::kSelectionRadius;
+using candidate_appearance::kSelectionHorizontalInset;
+using candidate_appearance::kSelectionVerticalInset;
+using candidate_appearance::kSelectionAccentMargin;
+using candidate_appearance::kSelectionAccentThickness;
+using candidate_appearance::kSelectionTextGap;
+
+bool UsesComfortableDensity(const commands::CandidateWindow& window) {
+  return window.category() == commands::CONVERSION ||
+         window.category() == commands::TRANSLITERATION;
+}
+
+bool UsesRefinedChrome(const commands::CandidateWindow& window) {
+  return UsesComfortableDensity(window) ||
+         window.category() == commands::PREDICTION ||
+         window.category() == commands::SUGGESTION;
+}
+
+bool ReservesAccentGutter(const commands::CandidateWindow& window,
+                          candidate_appearance::SelectionMode mode) {
+  // Passive suggestions have no selection. Avoid reserving an unused gutter
+  // while typing; if a focus is supplied, keep the same selection geometry.
+  return UsesRefinedChrome(window) &&
+         mode == candidate_appearance::SelectionMode::kAccent &&
+         (window.category() != commands::SUGGESTION ||
+          window.has_focused_index());
+}
+
+int ScaleSelectionMetric(int value, uint32_t dpi) {
+  return std::max(0, static_cast<int>(std::lround(
+                         value * GetDPIScalingFactor(dpi))));
+}
+
+// Use the same configured radius and DPI for layout reservation and the
+// final alpha mask. The generous dimensions avoid premature size clamping;
+// the actual mask may clamp to a smaller radius, which is always safe.
+int CandidateFrameStroke(const commands::CandidateWindow& window,
+                         uint32_t dpi) {
+  return UsesRefinedChrome(window) ? std::max(1, ScaleSelectionMetric(1, dpi))
+                                  : kWindowBorder;
+}
+
+int CandidateContentInset(const commands::CandidateWindow& window,
+                          uint32_t dpi) {
+  if (!UsesRefinedChrome(window)) {
+    return kWindowBorder;
+  }
+  const auto style_type =
+      RendererStyleHandler::GetRendererStyleTypeForCandidateWindow(window);
+  const int radius = GetRendererWindowCornerRadiusInPixels(
+      RendererStyleHandler::GetCandidateWindowCornerRadius(style_type), dpi,
+      std::numeric_limits<int>::max(), std::numeric_limits<int>::max());
+  return CandidateChromeSafeInset(radius, CandidateFrameStroke(window, dpi));
+}
+
+int HorizontalBodyEdgePadding(const commands::CandidateWindow& window,
+                              uint32_t dpi) {
+  return UsesRefinedChrome(window) && window.candidate_size() > 0
+             ? ScaleSelectionMetric(UsesComfortableDensity(window)
+                                        ? kBodyEdgePadding
+                                        : kCompactBodyEdgePadding,
+                                    dpi)
+             : 0;
+}
+
+int VerticalBodyEdgePadding(const commands::CandidateWindow& window,
+                            uint32_t dpi) {
+  return ScaleSelectionMetric(kVerticalCrossAxisEdgePadding, dpi) +
+         HorizontalBodyEdgePadding(window, dpi);
+}
+
+int FooterSeparatorHeight(const commands::CandidateWindow& window,
+                          uint32_t dpi) {
+  return UsesRefinedChrome(window)
+             ? std::max(1, ScaleSelectionMetric(kFooterSeparatorHeight, dpi))
+             : kFooterSeparatorHeight;
+}
+
+int FooterHorizontalPadding(const commands::CandidateWindow& window,
+                            uint32_t dpi) {
+  return UsesRefinedChrome(window)
+             ? ScaleSelectionMetric(kFooterHorizontalPadding, dpi)
+             : 0;
+}
+
+int FooterVerticalPadding(const commands::CandidateWindow& window,
+                          uint32_t dpi) {
+  return UsesRefinedChrome(window)
+             ? ScaleSelectionMetric(kFooterVerticalPadding, dpi)
+             : 0;
+}
+
+void FillSelectionShape(HDC dc, const Rect& rect, int radius, COLORREF color) {
+  if (rect.IsRectEmpty()) {
+    return;
+  }
+  ::SetDCBrushColor(dc, color);
+  if (radius <= 0) {
+    ::Rectangle(dc, rect.Left(), rect.Top(), rect.Right(), rect.Bottom());
+  } else {
+    ::RoundRect(dc, rect.Left(), rect.Top(), rect.Right(), rect.Bottom(),
+                radius * 2, radius * 2);
+  }
+}
 
 // usage type for each column.
 enum COLUMN_TYPE {
-  COLUMN_SHORTCUT = 0,  // show shortcut key
+  COLUMN_ACCENT_GUTTER = 0,  // reserved only for accent selection
+  COLUMN_SHORTCUT,           // show shortcut key
   COLUMN_GAP1,          // padding region
   COLUMN_CANDIDATE,     // show candidate string
   COLUMN_GAP2,          // padding region
   COLUMN_DESCRIPTION,   // show description message
+  COLUMN_INFORMATION_GUTTER,  // reserve marker space, not text
   NUMBER_OF_COLUMNS,    // number of columns. (this item should be last)
 };
 
@@ -159,6 +283,25 @@ COLORREF GetDefaultBackgroundColor(const RendererStyle& style) {
 
 COLORREF GetSelectedRowFrameColor(const RendererStyle& style) {
   return ToColorRef(style.focused_border_color());
+}
+
+COLORREF ResolveChromeColor(COLORREF preferred, COLORREF background,
+                            double contrast) {
+  const auto packed_rgb = [](COLORREF color) -> uint32_t {
+    return (static_cast<uint32_t>(GetRValue(color)) << 16) |
+           (static_cast<uint32_t>(GetGValue(color)) << 8) |
+           static_cast<uint32_t>(GetBValue(color));
+  };
+  const uint32_t rgb = ResolveSelectionContrastColor(
+      packed_rgb(preferred), packed_rgb(background), contrast);
+  return RGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff);
+}
+
+COLORREF GetCandidateFrameColor(const RendererStyle& style, bool refined) {
+  return refined ? ResolveChromeColor(GetFrameColor(style),
+                                      GetDefaultBackgroundColor(style),
+                                      kFrameContrast)
+                 : GetFrameColor(style);
 }
 
 COLORREF GetIndicatorBackgroundColor(const RendererStyle& style) {
@@ -254,6 +397,10 @@ std::wstring GetDisplayStringByColumn(
 
   switch (column_type) {
     case COLUMN_SHORTCUT:
+      // A durable user pin uses the existing shortcut/auxiliary column.
+      // No extra column or row height is introduced. Candidate selection
+      // shortcut bindings themselves are unchanged.
+      if (candidate.pinned()) return L"固";
       if (candidate.has_annotation()) {
         const commands::Annotation& annotation = candidate.annotation();
         if (annotation.has_shortcut()) {
@@ -322,6 +469,218 @@ void FillSolidRect(HDC dc, const RECT* rect, COLORREF color) {
 // ------------------------------------------------------------------------
 // CandidateWindow
 // ------------------------------------------------------------------------
+
+// An IME cannot take foreground focus from the application receiving text.
+// TrackPopupMenuEx on a NOACTIVATE candidate surface can leave a detached,
+// unresponsive menu. This popup is a nonactivating owned window with an
+// ordinary message loop; its owner verifies the selected candidate again.
+class PinPopupWindow final
+    : public ATL::CWindowImpl<
+          PinPopupWindow, ATL::CWindow,
+          ATL::CWinTraits<WS_POPUP,
+                          WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST>> {
+ public:
+  DECLARE_WND_CLASS_EX(L"MozkeyPinPopupWindow", CS_DBLCLKS, COLOR_MENU)
+
+  BEGIN_MSG_MAP(PinPopupWindow)
+  MESSAGE_HANDLER(WM_MOUSEACTIVATE, OnMouseActivate)
+  MESSAGE_HANDLER(WM_MOUSEMOVE, OnMouseMove)
+  MESSAGE_HANDLER(WM_MOUSELEAVE, OnMouseLeave)
+  MESSAGE_HANDLER(WM_ERASEBKGND, OnEraseBackground)
+  MESSAGE_HANDLER(WM_LBUTTONUP, OnLButtonUp)
+  MESSAGE_HANDLER(WM_PAINT, OnPaint)
+  MESSAGE_HANDLER(WM_TIMER, OnTimer)
+  END_MSG_MAP()
+
+  ~PinPopupWindow() {
+    if (m_hWnd != nullptr && ::IsWindow(m_hWnd)) {
+      DestroyWindow();
+    }
+  }
+
+  bool Open(HWND owner, const POINT& at, std::wstring label) {
+    owner_ = owner;
+    label_ = std::move(label);
+    if (owner == nullptr || !::IsWindow(owner)) return false;
+
+    dpi_ = ::GetDpiForWindow(owner);
+    if (dpi_ == 0) dpi_ = 96;
+    const auto dip = [this](int v) { return ::MulDiv(v, dpi_, 96); };
+    int width = dip(158);
+    const int height = dip(38);
+
+    if (HDC dc = ::GetDC(nullptr)) {
+      HFONT font = ::CreateFontW(-dip(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                                FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+      HGDIOBJ old_font = ::SelectObject(
+          dc, font != nullptr ? static_cast<HGDIOBJ>(font)
+                              : ::GetStockObject(DEFAULT_GUI_FONT));
+      SIZE text_size = {};
+      if (::GetTextExtentPoint32W(dc, label_.c_str(),
+                                  static_cast<int>(label_.size()),
+                                  &text_size)) {
+        width = std::max(width, static_cast<int>(text_size.cx) + dip(64));
+      }
+      ::SelectObject(dc, old_font);
+      if (font != nullptr) ::DeleteObject(font);
+      ::ReleaseDC(nullptr, dc);
+    }
+
+    int left = at.x;
+    int top = at.y;
+    MONITORINFO monitor = {.cbSize = sizeof(MONITORINFO)};
+    if (::GetMonitorInfoW(::MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST),
+                          &monitor)) {
+      const RECT& area = monitor.rcWork;
+      left = std::clamp(left, static_cast<int>(area.left),
+                        std::max(static_cast<int>(area.left),
+                                 static_cast<int>(area.right) - width));
+      top = std::clamp(top, static_cast<int>(area.top),
+                       std::max(static_cast<int>(area.top),
+                                static_cast<int>(area.bottom) - height));
+    }
+    RECT rect = {left, top, left + width, top + height};
+    if (Create(owner, rect, nullptr, WS_POPUP,
+               WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) == nullptr) {
+      return false;
+    }
+    HRGN rounded = ::CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                       dip(12), dip(12));
+    if (rounded != nullptr && !::SetWindowRgn(m_hWnd, rounded, FALSE)) {
+      ::DeleteObject(rounded);
+    }
+    ::SetTimer(m_hWnd, 1, 60, nullptr);
+    ::ShowWindow(m_hWnd, SW_SHOWNOACTIVATE);
+    ::UpdateWindow(m_hWnd);
+    return true;
+  }
+
+ private:
+  int Dip(int v) const { return ::MulDiv(v, dpi_, 96); }
+
+  LRESULT OnMouseActivate(UINT, WPARAM, LPARAM, BOOL&) {
+    return MA_NOACTIVATE;
+  }
+
+  LRESULT OnMouseMove(UINT, WPARAM, LPARAM, BOOL&) {
+    if (!hovered_) {
+      hovered_ = true;
+      ::InvalidateRect(m_hWnd, nullptr, FALSE);
+    }
+    TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, m_hWnd, 0};
+    ::TrackMouseEvent(&track);
+    return 0;
+  }
+
+  LRESULT OnMouseLeave(UINT, WPARAM, LPARAM, BOOL&) {
+    hovered_ = false;
+    ::InvalidateRect(m_hWnd, nullptr, FALSE);
+    return 0;
+  }
+
+  LRESULT OnEraseBackground(UINT, WPARAM, LPARAM, BOOL&) { return 1; }
+
+  LRESULT OnLButtonUp(UINT, WPARAM, LPARAM lp, BOOL&) {
+    const POINT point = {GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+    RECT rect = {};
+    if (::GetClientRect(m_hWnd, &rect) && ::PtInRect(&rect, point)) {
+      ::PostMessageW(owner_, kPinPopupSelectedMessage, 0,
+                     reinterpret_cast<LPARAM>(m_hWnd));
+    }
+    return 0;
+  }
+
+  LRESULT OnPaint(UINT, WPARAM, LPARAM, BOOL&) {
+    PAINTSTRUCT paint = {};
+    const HDC dc = ::BeginPaint(m_hWnd, &paint);
+    if (dc == nullptr) return 0;
+    RECT rect = {};
+    ::GetClientRect(m_hWnd, &rect);
+    const COLORREF base = ::GetSysColor(COLOR_WINDOW);
+    const COLORREF selection = ::GetSysColor(COLOR_HIGHLIGHT);
+    // A 9% tint is legible without looking like a selected candidate row.
+    const auto mix = [](BYTE a, BYTE b) -> BYTE {
+      return static_cast<BYTE>((91 * static_cast<int>(a) +
+                                9 * static_cast<int>(b)) / 100);
+    };
+    const COLORREF fill = hovered_
+        ? RGB(mix(GetRValue(base), GetRValue(selection)),
+              mix(GetGValue(base), GetGValue(selection)),
+              mix(GetBValue(base), GetBValue(selection)))
+        : base;
+    HBRUSH background = ::CreateSolidBrush(fill);
+    HPEN border = ::CreatePen(PS_SOLID, 1, ::GetSysColor(COLOR_3DSHADOW));
+    HGDIOBJ old_brush = ::SelectObject(dc, background);
+    HGDIOBJ old_pen = ::SelectObject(dc, border);
+    ::RoundRect(dc, 0, 0, rect.right, rect.bottom, Dip(12), Dip(12));
+    ::SelectObject(dc, old_brush);
+    ::SelectObject(dc, old_pen);
+    ::DeleteObject(background);
+    ::DeleteObject(border);
+
+    const COLORREF text_color = ::GetSysColor(COLOR_WINDOWTEXT);
+    HPEN icon_pen = ::CreatePen(PS_SOLID, std::max(1, Dip(1)), text_color);
+    HGDIOBJ previous_pen = ::SelectObject(dc, icon_pen);
+    const int x = Dip(20);
+    const int y = (rect.bottom - rect.top) / 2;
+    // Draw a compact, monochrome pushpin icon; never depend on emoji fonts.
+    ::MoveToEx(dc, x - Dip(5), y - Dip(7), nullptr);
+    ::LineTo(dc, x + Dip(5), y - Dip(7));
+    ::MoveToEx(dc, x - Dip(3), y - Dip(7), nullptr);
+    ::LineTo(dc, x - Dip(3), y - Dip(1));
+    ::LineTo(dc, x + Dip(3), y - Dip(1));
+    ::LineTo(dc, x + Dip(3), y - Dip(7));
+    ::MoveToEx(dc, x - Dip(6), y + Dip(1), nullptr);
+    ::LineTo(dc, x + Dip(6), y + Dip(1));
+    ::MoveToEx(dc, x, y + Dip(1), nullptr);
+    ::LineTo(dc, x, y + Dip(9));
+    ::SelectObject(dc, previous_pen);
+    ::DeleteObject(icon_pen);
+
+    HFONT font = ::CreateFontW(-Dip(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE,
+                              FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                              DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HGDIOBJ old_font = ::SelectObject(
+        dc, font != nullptr ? static_cast<HGDIOBJ>(font)
+                            : ::GetStockObject(DEFAULT_GUI_FONT));
+    ::SetBkMode(dc, TRANSPARENT);
+    ::SetTextColor(dc, text_color);
+    RECT label_rect = {Dip(40), 0, rect.right - Dip(12), rect.bottom};
+    ::DrawTextW(dc, label_.c_str(), static_cast<int>(label_.size()),
+                &label_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+                                 DT_END_ELLIPSIS | DT_NOPREFIX);
+    ::SelectObject(dc, old_font);
+    if (font != nullptr) ::DeleteObject(font);
+    ::EndPaint(m_hWnd, &paint);
+    return 0;
+  }
+
+  LRESULT OnTimer(UINT, WPARAM, LPARAM, BOOL&) {
+    if (::GetAsyncKeyState(VK_ESCAPE) & 0x8000) {
+      ::PostMessageW(owner_, kPinPopupDismissMessage, 0,
+                     reinterpret_cast<LPARAM>(m_hWnd));
+      return 0;
+    }
+    if (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+      RECT bounds = {};
+      POINT cursor = {};
+      if (::GetWindowRect(m_hWnd, &bounds) && ::GetCursorPos(&cursor) &&
+          !::PtInRect(&bounds, cursor)) {
+        ::PostMessageW(owner_, kPinPopupDismissMessage, 0,
+                       reinterpret_cast<LPARAM>(m_hWnd));
+      }
+    }
+    return 0;
+  }
+
+  HWND owner_ = nullptr;
+  std::wstring label_;
+  UINT dpi_ = 96;
+  bool hovered_ = false;
+};
 
 CandidateWindow::CandidateWindow()
     : candidate_window_(std::make_unique<commands::CandidateWindow>()),
@@ -405,6 +764,7 @@ void CandidateWindow::EnableOrDisableWindowForWorkaround() {
 }
 
 void CandidateWindow::OnDestroy() {
+  DismissPinPopup();
   ClearBitmapCache();
   shadow_window_.Destroy();
   // Standalone mozc_renderer.exe uses window destruction to terminate its
@@ -452,10 +812,17 @@ Rect CandidateWindow::GetFooterRect() const {
   if (IsVerticalLayout()) {
     return vertical_layout_->GetFooterRect();
   }
-  return table_layout_->GetFooterRect();
+  Rect footer = table_layout_->GetFooterRect();
+  // The table footer reservation also holds the blank body-end margin.
+  // Return only the real footer to DrawFooter, including its separator.
+  footer.DeflateRect(0, std::min(footer.Height(),
+                                HorizontalBodyEdgePadding(*candidate_window_,
+                                                          dpi_)),
+                     0, 0);
+  return footer;
 }
 
-Size CandidateWindow::MeasureVerticalFooterSize() const {
+Size CandidateWindow::MeasureFooterSize() const {
   Size footer_size(0, 0);
   if (!candidate_window_->has_footer()) {
     return footer_size;
@@ -500,13 +867,15 @@ Size CandidateWindow::MeasureVerticalFooterSize() const {
     }
   }
 
-  if (footer_size.height > 0) {
-    footer_size.height += kFooterSeparatorHeight;
-  }
-  return footer_size;
+  return PadCandidateFooter(
+      footer_size, FooterHorizontalPadding(*candidate_window_, dpi_),
+      FooterVerticalPadding(*candidate_window_, dpi_),
+      FooterSeparatorHeight(*candidate_window_, dpi_));
 }
 
-bool CandidateWindow::TryUpdateVerticalLayout() {
+bool CandidateWindow::TryUpdateVerticalLayout(int scrollbar_height,
+                                              int spacing_adjustment,
+                                              int selection_style) {
   if (!text_renderer_->SupportsVerticalText(TextRenderer::FONTSET_CANDIDATE)) {
     return false;
   }
@@ -558,12 +927,21 @@ bool CandidateWindow::TryUpdateVerticalLayout() {
       candidate_window_->category() == commands::SUGGESTION;
 
   VerticalCandidateLayout::Parameters parameters;
-  parameters.window_border = kWindowBorder;
+  parameters.window_border =
+      CandidateContentInset(*candidate_window_, dpi_);
   parameters.cross_axis_edge_padding =
-      scale_metric(kVerticalCrossAxisEdgePadding);
+      VerticalBodyEdgePadding(*candidate_window_, dpi_);
   parameters.candidate_gap = scale_metric(kVerticalCandidateGap);
   parameters.card_horizontal_padding =
       scale_metric(kVerticalCardHorizontalPadding);
+  if (UsesRefinedChrome(*candidate_window_)) {
+    parameters.card_horizontal_padding =
+        candidate_appearance::AdjustCandidateSpacing(
+            parameters.card_horizontal_padding, spacing_adjustment, dpi_scale,
+            candidate_appearance::NormalizeSelectionMode(selection_style),
+            candidate_appearance::CandidateStandardSpacingAdjustment(
+                /*vertical=*/true, UsesComfortableDensity(*candidate_window_)));
+  }
   parameters.card_vertical_padding =
       scale_metric(is_passive_suggestion
                        ? kVerticalSuggestionCardVerticalPadding
@@ -576,9 +954,17 @@ bool CandidateWindow::TryUpdateVerticalLayout() {
       scale_metric(is_passive_suggestion
                        ? kVerticalSuggestionValueDescriptionGap
                        : kVerticalValueDescriptionGap);
+  // Preserve the legacy USAGE reservation; refined candidates reserve the
+  // complete marker thickness, text gap and scrollbar-side separation.
   parameters.information_marker_tail_reserve =
-      scale_metric(kVerticalInformationMarkerTailReserve);
-  parameters.footer_size = MeasureVerticalFooterSize();
+      UsesRefinedChrome(*candidate_window_)
+          ? CandidateInformationMarkerReservation(
+                scale_metric(kInformationMarkerThickness),
+                scale_metric(kInformationMarkerTrailingGap),
+                scale_metric(kInformationMarkerTextGap), 0)
+          : scale_metric(kLegacyVerticalInformationMarkerTailReserve);
+  parameters.footer_size = MeasureFooterSize();
+  parameters.scrollbar_height = scrollbar_height;
 
   vertical_layout_->Initialize(metrics, parameters);
   layout_mode_ = LayoutMode::kVertical;
@@ -669,6 +1055,7 @@ void CandidateWindow::HandleMouseEvent(UINT nFlags, const CPoint& point,
 }
 
 void CandidateWindow::OnLButtonDown(UINT nFlags, CPoint point) {
+  DismissPinPopup();
   // Suggestion is a sub-mode of COMPOSITION with no focused candidate.
   // HIGHLIGHT_CANDIDATE calls Session::SelectCandidateInternal(), which
   // switches the session to CONVERSION.  With the in-process renderer that
@@ -706,6 +1093,99 @@ void CandidateWindow::OnLButtonUp(UINT nFlags, CPoint point) {
   }
 
   HandleMouseEvent(nFlags, point, true);
+}
+
+void CandidateWindow::DismissPinPopup() {
+  pin_popup_window_.reset();
+  pin_menu_selection_.reset();
+}
+
+void CandidateWindow::OnPinPopupDismissed(HWND popup) {
+  if (pin_popup_window_ != nullptr &&
+      popup == pin_popup_window_->m_hWnd) {
+    DismissPinPopup();
+  }
+}
+
+void CandidateWindow::OnPinPopupSelected(HWND popup) {
+  if (pin_popup_window_ == nullptr ||
+      popup != pin_popup_window_->m_hWnd ||
+      !pin_menu_selection_.has_value()) {
+    return;
+  }
+  const PinMenuSelection selection = *pin_menu_selection_;
+  DismissPinPopup();
+
+  // Reject delayed clicks after renderer updates or candidate-ID reuse.
+  if (send_command_interface_ == nullptr ||
+      candidate_window_->category() != commands::CONVERSION ||
+      candidate_window_->pin_reading() != selection.reading) {
+    return;
+  }
+  bool visible = false;
+  for (const auto& candidate : candidate_window_->candidate()) {
+    if (candidate.has_id() && candidate.id() == selection.id &&
+        candidate.value() == selection.value &&
+        candidate.pinned() == selection.pinned &&
+        (selection.pinned || candidate.pin_eligible())) {
+      visible = true;
+      break;
+    }
+  }
+  if (!visible) return;
+
+  commands::SessionCommand command;
+  command.set_type(selection.pinned
+                       ? commands::SessionCommand::UNPIN_CANDIDATE
+                       : commands::SessionCommand::PIN_CANDIDATE);
+  command.set_id(selection.id);
+  command.set_text(selection.value);
+  command.set_pin_reading(selection.reading);
+  commands::Output output;
+  const bool success = send_command_interface_->SendCommand(command, &output);
+  // This bridge queues a Windows message; the Output is not a synchronous
+  // acknowledgement from Session. Only transport rejection is known here.
+  if (!success) {
+    LOG(WARNING) << "[mozkey-pin] renderer callback rejected the command";
+  }
+}
+
+void CandidateWindow::OnRButtonUp(CPoint point) {
+  // Close an older popup before accepting another click.
+  DismissPinPopup();
+  if (send_command_interface_ == nullptr ||
+      candidate_window_->category() != commands::CONVERSION ||
+      candidate_window_->pin_reading().empty()) {
+    return;
+  }
+
+  for (size_t i = 0; i < candidate_window_->candidate_size(); ++i) {
+    const auto& candidate = candidate_window_->candidate(i);
+    if (!candidate.has_id() || candidate.value().empty() ||
+        (!candidate.pinned() && !candidate.pin_eligible()) ||
+        !ToCRect(GetCandidateRect(i)).PtInRect(point)) {
+      continue;
+    }
+
+    const PinMenuSelection selection = {
+        .id = candidate.id(),
+        .reading = candidate_window_->pin_reading(),
+        .value = candidate.value(),
+        .pinned = candidate.pinned(),
+    };
+    CPoint screen_point = point;
+    ClientToScreen(&screen_point);
+    auto menu = std::make_unique<PinPopupWindow>();
+    const POINT screen = {screen_point.x, screen_point.y};
+    if (!menu->Open(m_hWnd, screen, selection.pinned
+                                       ? L"固定を解除"
+                                       : L"先頭に固定")) {
+      return;
+    }
+    pin_menu_selection_ = selection;
+    pin_popup_window_ = std::move(menu);
+    return;
+  }
 }
 
 void CandidateWindow::OnMouseMove(UINT nFlags, CPoint point) {
@@ -801,9 +1281,10 @@ bool CandidateWindow::RenderToBitmapCache() {
   const int corner_radius = GetRendererWindowCornerRadiusInPixels(
       RendererStyleHandler::GetCandidateWindowCornerRadius(style_type), dpi_,
       layout_size.width, layout_size.height);
-  ApplyRoundedRectAlphaAndBorder(pixels, layout_size.width, layout_size.height,
-                                 corner_radius, kWindowBorder,
-                                 GetFrameColor(style));
+  ApplyRoundedRectAlphaAndBorder(
+      pixels, layout_size.width, layout_size.height, corner_radius,
+      CandidateFrameStroke(*candidate_window_, dpi_),
+      GetCandidateFrameColor(style, UsesRefinedChrome(*candidate_window_)));
 
   cached_bitmap_ = std::move(bitmap);
   cached_bitmap_size_ = layout_size;
@@ -860,7 +1341,7 @@ void CandidateWindow::DoPaint(HDC dc, bool draw_frame) {
   DrawSelectedRect(dc);
   DrawCells(dc);
   DrawInformationIcon(dc);
-  DrawVScrollBar(dc);
+  DrawScrollBar(dc);
   DrawFooter(dc);
   if (draw_frame) {
     DrawFrame(dc);
@@ -869,11 +1350,13 @@ void CandidateWindow::DoPaint(HDC dc, bool draw_frame) {
 
 void CandidateWindow::OnShowWindow(BOOL shown, UINT /*status*/) {
   if (!shown) {
+    DismissPinPopup();
     shadow_window_.Hide();
   }
 }
 
 void CandidateWindow::HideWithEffects() {
+  DismissPinPopup();
   shadow_window_.Hide();
   if (m_hWnd != nullptr && ::IsWindow(m_hWnd)) {
     ShowWindow(SW_HIDE);
@@ -910,6 +1393,7 @@ void CandidateWindow::UpdateLayout(
 void CandidateWindow::UpdateLayout(
     const commands::CandidateWindow& candidates,
     LayoutMode requested_layout_mode) {
+  DismissPinPopup();
   ClearBitmapCache();
 
   if (suggestion_mouse_gesture_active_ &&
@@ -948,75 +1432,50 @@ void CandidateWindow::UpdateLayout(
       return;
   }
 
+  // Both writing directions use the same scaled scrollbar thickness.
+  int scrollbar_thickness =
+      candidate_window_->candidate_size() < candidate_window_->size()
+          ? std::max(1, layout_style.has_scrollbar_width()
+                            ? layout_style.scrollbar_width()
+                            : indicator_width_)
+          : 0;
+  if (UsesRefinedChrome(*candidate_window_)) {
+    scrollbar_thickness = CandidateScrollbarReservation(
+        scrollbar_thickness, ScaleSelectionMetric(kScrollbarExtraWidth, dpi_),
+        ScaleSelectionMetric(kScrollbarMinimumVisibleWidth, dpi_),
+        ScaleSelectionMetric(kScrollbarInset, dpi_));
+  }
   if (requested_layout_mode == LayoutMode::kVertical &&
-      TryUpdateVerticalLayout()) {
+      TryUpdateVerticalLayout(scrollbar_thickness,
+                              layout_style.candidate_spacing_adjustment(),
+                              layout_style.candidate_selection_style())) {
     RenderToBitmapCache();
     return;
   }
 
   table_layout_->Initialize(candidate_window_->candidate_size(),
                             NUMBER_OF_COLUMNS);
+  // TableLayout retains the previous EnsureColumnsWidth request. Explicitly
+  // clear it so a compact suggestion cannot inherit a conversion minimum.
+  table_layout_->EnsureColumnsWidth(COLUMN_CANDIDATE, COLUMN_DESCRIPTION, 0);
 
-  table_layout_->SetWindowBorder(kWindowBorder);
+  table_layout_->SetWindowBorder(
+      CandidateContentInset(*candidate_window_, dpi_));
 
-  // Add a vertical scroll bar if candidate list consists of more than
-  // one page.
-  if (candidate_window_->candidate_size() < candidate_window_->size()) {
-    const int scrollbar_width = layout_style.has_scrollbar_width()
-                                    ? layout_style.scrollbar_width()
-                                    : indicator_width_;
-    table_layout_->SetVScrollBar(std::max(1, scrollbar_width));
+  // Use the existing reserved header/footer space rather than altering the
+  // row pitch, candidate hit rectangles or scrollbar indicator geometry.
+  const int body_edge = HorizontalBodyEdgePadding(*candidate_window_, dpi_);
+  if (body_edge > 0) {
+    table_layout_->EnsureHeaderSize(Size(0, body_edge));
+    table_layout_->EnsureFooterSize(Size(0, body_edge));
+  }
+
+  if (scrollbar_thickness > 0) {
+    table_layout_->SetVScrollBar(scrollbar_thickness);
   }
 
   if (candidate_window_->has_footer()) {
-    Size footer_size(0, 0);
-
-    // Reserve space for important footer labels.
-    // Keep hiding the simple suggestion hint such as "Tabキーで選択",
-    // but preserve operational hints such as "Ctrl+Delで履歴から削除".
-    if (candidate_window_->footer().has_label() &&
-        ShouldRenderFooterText(candidate_window_->footer().label())) {
-      const std::wstring footer_label =
-          mozc::win32::Utf8ToWide(candidate_window_->footer().label());
-      const Size label_string_size = text_renderer_->MeasureString(
-          TextRenderer::FONTSET_FOOTER_LABEL, L" " + footer_label + L" ");
-      footer_size.width += label_string_size.width;
-      footer_size.height = std::max(footer_size.height, label_string_size.height);
-    } else if (candidate_window_->footer().has_sub_label() &&
-              ShouldRenderFooterText(candidate_window_->footer().sub_label())) {
-      const std::wstring footer_sub_label =
-          mozc::win32::Utf8ToWide(candidate_window_->footer().sub_label());
-      const Size label_string_size = text_renderer_->MeasureString(
-          TextRenderer::FONTSET_FOOTER_SUBLABEL, L" " + footer_sub_label + L" ");
-      footer_size.width += label_string_size.width;
-      footer_size.height = std::max(footer_size.height, label_string_size.height);
-    }
-
-    // Calculate the size to display a index string.
-    if (candidate_window_->footer().index_visible()) {
-      const std::wstring index_guide_string =
-          mozc::win32::Utf8ToWide(GetIndexGuideString(*candidate_window_));
-      const Size index_guide_size = text_renderer_->MeasureString(
-          TextRenderer::FONTSET_FOOTER_INDEX, index_guide_string);
-      footer_size.width += index_guide_size.width;
-      footer_size.height =
-          std::max(footer_size.height, index_guide_size.height);
-    }
-
-    // Calculate the size to display a Footer logo.
-    if (footer_logo_.is_valid()) {
-      if (candidate_window_->footer().logo_visible()) {
-        footer_size.width += footer_logo_display_size_.width;
-        footer_size.height =
-            std::max(footer_size.height, footer_logo_display_size_.height);
-      } else if (footer_size.height > 0) {
-        // Ensure the footer height is greater than the Footer logo height
-        // even if the Footer logo is absent.  This hack prevents the footer
-        // from changing its height too frequently.
-        footer_size.height =
-            std::max(footer_size.height, footer_logo_display_size_.height);
-      }
-    }
+    Size footer_size = MeasureFooterSize();
 
     // Ensure minimum columns width if candidate list consists of more than
     // one page.
@@ -1031,16 +1490,43 @@ void CandidateWindow::UpdateLayout(
     }
 
     if (footer_size.height > 0) {
-      // Add separator height only when footer content actually exists.
-      footer_size.height += kFooterSeparatorHeight;
+      // Reserve the body-end margin in addition to the measured footer.
+      footer_size.height += body_edge;
       table_layout_->EnsureFooterSize(footer_size);
     }
   }
 
-  const int row_rect_padding = layout_style.has_row_rect_padding()
-                                   ? layout_style.row_rect_padding()
-                                   : kRowRectPadding;
-  table_layout_->SetRowRectPadding(std::max(0, row_rect_padding));
+  int row_rect_padding = layout_style.has_row_rect_padding()
+                             ? layout_style.row_rect_padding()
+                             : kRowRectPadding;
+  if (UsesComfortableDensity(*candidate_window_)) {
+    // The vertical layout above already has its own cross-axis spacing.
+    // Prediction and passive suggestion keep their existing row pitch.
+    const int comfortable_padding = static_cast<int>(std::lround(
+        kHorizontalConversionPadding * GetDPIScalingFactor(dpi_)));
+    row_rect_padding = std::max(row_rect_padding, comfortable_padding);
+  }
+  row_rect_padding = std::max(0, row_rect_padding);
+  const auto selection_mode = candidate_appearance::NormalizeSelectionMode(
+      layout_style.candidate_selection_style());
+  const int vertical_padding = UsesRefinedChrome(*candidate_window_)
+      ? candidate_appearance::AdjustCandidateSpacing(
+            row_rect_padding, layout_style.candidate_spacing_adjustment(),
+            GetDPIScalingFactor(dpi_), selection_mode,
+            candidate_appearance::CandidateStandardSpacingAdjustment(
+                /*vertical=*/false, UsesComfortableDensity(*candidate_window_)))
+      : row_rect_padding;
+  if (UsesRefinedChrome(*candidate_window_)) {
+    row_rect_padding = candidate_appearance::CandidateSelectionHorizontalPadding(
+        row_rect_padding, GetDPIScalingFactor(dpi_), selection_mode);
+  }
+  table_layout_->SetRowRectPadding(row_rect_padding, vertical_padding);
+  if (ReservesAccentGutter(*candidate_window_, selection_mode)) {
+    // Reserve a constant gutter for every row, not just the selected one.
+    // Height zero cannot increase the existing row height beyond padding.
+    table_layout_->EnsureCellSize(
+        COLUMN_ACCENT_GUTTER, Size(ScaleSelectionMetric(kAccentGutter, dpi_), 0));
+  }
 
   // put a padding in COLUMN_GAP1.
   // the width is determined to be equal to the width of " ".
@@ -1049,6 +1535,10 @@ void CandidateWindow::UpdateLayout(
   table_layout_->EnsureCellSize(COLUMN_GAP1, gap1_size);
 
   bool description_found = false;
+  // Keep the lane stable across a scrolling viewport even when the current
+  // slice has no information marker. A short passive list without markers
+  // does not pay this width cost.
+  bool information_lane_needed = scrollbar_thickness > 0;
 
   // calculate table size.
   for (size_t i = 0; i < candidate_window_->candidate_size(); ++i) {
@@ -1060,6 +1550,7 @@ void CandidateWindow::UpdateLayout(
         GetDisplayStringByColumn(candidate, COLUMN_DESCRIPTION);
     const std::wstring candidate_string =
         GetDisplayStringByColumn(candidate, COLUMN_CANDIDATE);
+    information_lane_needed |= candidate.has_information_id();
 
     if (!shortcut.empty()) {
       std::wstring text;
@@ -1098,6 +1589,16 @@ void CandidateWindow::UpdateLayout(
   const Size gap2_size = text_renderer_->MeasureString(
       TextRenderer::FONTSET_CANDIDATE, gap2_string);
   table_layout_->EnsureCellSize(COLUMN_GAP2, gap2_size);
+
+  if (UsesRefinedChrome(*candidate_window_) && information_lane_needed) {
+    const int marker_lane = CandidateInformationMarkerReservation(
+        ScaleSelectionMetric(kInformationMarkerThickness, dpi_),
+        ScaleSelectionMetric(kInformationMarkerTrailingGap, dpi_),
+        ScaleSelectionMetric(kInformationMarkerTextGap, dpi_),
+        std::max(0, row_rect_padding));
+    table_layout_->EnsureCellSize(COLUMN_INFORMATION_GUTTER,
+                                  Size(marker_lane, 0));
+  }
 
   table_layout_->FreezeLayout();
 
@@ -1224,6 +1725,9 @@ void CandidateWindow::DrawCells(HDC dc) {
        ++type_index) {
     const COLUMN_TYPE column_type = kColumnTypes[type_index];
     const TextRenderer::FONT_TYPE font_type = kFontTypes[type_index];
+    const bool optical_alignment = UsesRefinedChrome(*candidate_window_);
+    const int inset = ScaleSelectionMetric(1, dpi_);
+    std::optional<float> optical_offset;
 
     std::vector<TextRenderingInfo> display_list;
     for (size_t i = 0; i < candidate_window_->candidate_size(); ++i) {
@@ -1231,38 +1735,84 @@ void CandidateWindow::DrawCells(HDC dc) {
           candidate_window_->candidate(i);
       const std::wstring display_string =
           GetDisplayStringByColumn(candidate, column_type);
-      const Rect text_rect = table_layout_->GetCellRect(i, column_type);
+      Rect text_rect = table_layout_->GetCellRect(i, column_type);
+      if (optical_alignment && !display_string.empty()) {
+        // Every table row has the same padding. Check for vertical slack
+        // only once per nonempty column, and avoid unused font queries.
+        if (!optical_offset.has_value()) {
+          const Rect row = table_layout_->GetRowRect(i);
+          optical_offset =
+              (text_rect.Top() - row.Top() > inset ||
+               row.Bottom() - text_rect.Bottom() > inset)
+                  ? text_renderer_->GetHorizontalCandidateTextOffset(font_type)
+                  : 0.0f;
+        }
+        if (*optical_offset != 0.0f) {
+          text_rect = OffsetCandidateTextRect(
+              text_rect, table_layout_->GetRowRect(i), inset, *optical_offset);
+        }
+      }
       display_list.push_back(TextRenderingInfo(display_string, text_rect));
     }
     text_renderer_->RenderTextList(dc, display_list, font_type);
   }
 }
 
-void CandidateWindow::DrawVScrollBar(HDC dc) {
-  if (IsVerticalLayout()) {
+void CandidateWindow::DrawScrollBar(HDC dc) {
+  const bool vertical = IsVerticalLayout();
+  const Rect scrollbar_rect =
+      vertical ? vertical_layout_->GetHorizontalScrollBarRect()
+               : table_layout_->GetVScrollBarRect();
+  if (scrollbar_rect.IsRectEmpty() || candidate_window_->candidate_size() == 0) {
     return;
   }
 
-  const Rect& vscroll_rect = table_layout_->GetVScrollBarRect();
-
-  if (!vscroll_rect.IsRectEmpty() && candidate_window_->candidate_size() > 0) {
-    const int begin_index = candidate_window_->candidate(0).index();
-    const int candidates_in_page = candidate_window_->candidate_size();
-    const int candidates_total = candidate_window_->size();
-    const int end_index =
-        candidate_window_->candidate(candidates_in_page - 1).index();
-
+  const int begin_index = candidate_window_->candidate(0).index();
+  const int candidates_in_page = candidate_window_->candidate_size();
+  const int candidates_total = candidate_window_->size();
+  const int end_index =
+      candidate_window_->candidate(candidates_in_page - 1).index();
+  if (UsesRefinedChrome(*candidate_window_)) {
+    const auto geometry = MakeCandidateScrollbarGeometry(
+        scrollbar_rect, vertical,
+        vertical ? VerticalBodyEdgePadding(*candidate_window_, dpi_) : 0,
+        ScaleSelectionMetric(kScrollbarInset, dpi_), begin_index, end_index,
+        candidates_total);
+    if (geometry.track.IsRectEmpty()) {
+      return;
+    }
     const auto style = GetCurrentRendererStyle(
         GetRendererStyleType(*candidate_window_));
-    const CRect background_crect = ToCRect(vscroll_rect);
-    FillSolidRect(dc, &background_crect, GetIndicatorBackgroundColor(style));
-
-    const mozc::Rect& indicator_rect = table_layout_->GetVScrollIndicatorRect(
-        begin_index, end_index, candidates_total);
-
-    const CRect indicator_crect = ToCRect(indicator_rect);
-    FillSolidRect(dc, &indicator_crect, GetIndicatorColor(style));
+    const auto previous_pen = wil::SelectObject(
+        dc, static_cast<HPEN>(::GetStockObject(NULL_PEN)));
+    const auto previous_brush = wil::SelectObject(
+        dc, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+    FillSelectionShape(dc, geometry.track,
+                       CandidateScrollbarRadius(geometry.track),
+                       GetIndicatorBackgroundColor(style));
+    FillSelectionShape(dc, geometry.thumb,
+                       CandidateScrollbarRadius(geometry.thumb),
+                       ResolveChromeColor(GetIndicatorColor(style),
+                                          GetIndicatorBackgroundColor(style),
+                                          kScrollbarThumbContrast));
+    return;
   }
+
+  const Rect indicator_rect =
+      vertical ? vertical_layout_->GetHorizontalScrollIndicatorRect(
+                     begin_index, end_index, candidates_total)
+               : table_layout_->GetVScrollIndicatorRect(
+                     begin_index, end_index, candidates_total);
+  if (indicator_rect.IsRectEmpty()) {
+    return;
+  }
+
+  const auto style = GetCurrentRendererStyle(
+      GetRendererStyleType(*candidate_window_));
+  const CRect background_crect = ToCRect(scrollbar_rect);
+  FillSolidRect(dc, &background_crect, GetIndicatorBackgroundColor(style));
+  const CRect indicator_crect = ToCRect(indicator_rect);
+  FillSolidRect(dc, &indicator_crect, GetIndicatorColor(style));
 }
 
 void CandidateWindow::DrawShortcutBackground(HDC dc) {
@@ -1271,7 +1821,8 @@ void CandidateWindow::DrawShortcutBackground(HDC dc) {
   }
 
   if (table_layout_->number_of_columns() > 0) {
-    Rect shortcut_colmun_rect = table_layout_->GetColumnRect(0);
+    Rect shortcut_colmun_rect =
+        table_layout_->GetColumnRect(COLUMN_SHORTCUT);
     if (!shortcut_colmun_rect.IsRectEmpty()) {
       // Due to the mismatch of the implementation of the TableLayout class
       // and the design requiement, we have to *fix* the width and origin
@@ -1279,9 +1830,11 @@ void CandidateWindow::DrawShortcutBackground(HDC dc) {
       // If you remove this *fix*, an empty region appears between the
       // left window border and the colored region of the shortcut column.
       const Rect row_rect = table_layout_->GetRowRect(0);
-      const int width = shortcut_colmun_rect.Right() - row_rect.Left();
-      shortcut_colmun_rect.origin.x = row_rect.Left();
-      shortcut_colmun_rect.size.width = width;
+      if (!UsesRefinedChrome(*candidate_window_)) {
+        const int width = shortcut_colmun_rect.Right() - row_rect.Left();
+        shortcut_colmun_rect.origin.x = row_rect.Left();
+        shortcut_colmun_rect.size.width = width;
+      }
       const auto style = GetCurrentRendererStyle(
         GetRendererStyleType(*candidate_window_));
       const CRect shortcut_colmun_crect = ToCRect(shortcut_colmun_rect);
@@ -1300,26 +1853,27 @@ void CandidateWindow::DrawFooter(HDC dc) {
   const auto style = GetCurrentRendererStyle(
         GetRendererStyleType(*candidate_window_));
 
-  const COLORREF kFooterSeparatorColors[kFooterSeparatorHeight] = {
-    GetFooterBorderColor(style)};
-
-  // DC pen is available in Windows 2000 and later.
-  {
-    wil::unique_select_object prev_pen =
-        wil::SelectObject(dc, static_cast<HPEN>(::GetStockObject(DC_PEN)));
-    for (size_t i = 0, y = footer_rect.Top(); i < kFooterSeparatorHeight;
-         y++, i++) {
-      if (i < std::size(kFooterSeparatorColors)) {
-        ::SetDCPenColor(dc, kFooterSeparatorColors[i]);
-        ::MoveToEx(dc, footer_rect.Left(), y, nullptr);
-        ::LineTo(dc, footer_rect.Right(), y);
-      }
-    }
+  const COLORREF separator_color = UsesRefinedChrome(*candidate_window_)
+      ? ResolveChromeColor(GetFooterBorderColor(style),
+                           GetDefaultBackgroundColor(style),
+                           kFooterSeparatorContrast)
+      : GetFooterBorderColor(style);
+  const int separator_height = std::min(
+      footer_rect.Height(), FooterSeparatorHeight(*candidate_window_, dpi_));
+  const int horizontal_padding =
+      FooterHorizontalPadding(*candidate_window_, dpi_);
+  const int vertical_padding = FooterVerticalPadding(*candidate_window_, dpi_);
+  const Rect separator_rect = InsetCandidateFooter(
+      Rect(footer_rect.Left(), footer_rect.Top(), footer_rect.Width(),
+           separator_height), horizontal_padding, 0);
+  if (!separator_rect.IsRectEmpty()) {
+    const CRect line = ToCRect(separator_rect);
+    FillSolidRect(dc, &line, separator_color);
   }
 
   const Rect footer_content_rect(
-      footer_rect.Left(), footer_rect.Top() + kFooterSeparatorHeight,
-      footer_rect.Width(), footer_rect.Height() - kFooterSeparatorHeight);
+      footer_rect.Left(), footer_rect.Top() + separator_height,
+      footer_rect.Width(), footer_rect.Height() - separator_height);
 
   // Draw flat footer background for a cleaner modern look.
   {
@@ -1327,62 +1881,60 @@ void CandidateWindow::DrawFooter(HDC dc) {
     FillSolidRect(dc, &footer_content_crect, GetFooterTopColor(style));
   }
 
-  int left_used = 0;
-
-  if (candidate_window_->footer().logo_visible() && footer_logo_.is_valid()) {
-    const int top_offset =
-        (footer_content_rect.Height() - footer_logo_display_size_.height) / 2;
-    wil::unique_hdc src_dc(::CreateCompatibleDC(dc));
-    wil::unique_select_object old_bitmap =
-        wil::SelectObject(src_dc.get(), footer_logo_.get());
-
-    BITMAP bm = {};
-    ::GetObject(footer_logo_.get(), sizeof(bm), &bm);
-    const CSize src_size(bm.bmWidth, bm.bmHeight);
-
-    // NOTE: AC_SRC_ALPHA requires PBGRA (pre-multiplied alpha) DIB.
-    const BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-    ::AlphaBlend(
-        dc, footer_content_rect.Left(), footer_content_rect.Top() + top_offset,
-        footer_logo_display_size_.width, footer_logo_display_size_.height,
-        src_dc.get(), 0, 0, src_size.cx, src_size.cy, bf);
-
-    left_used = footer_content_rect.Left() + footer_logo_display_size_.width;
+  const Rect content = InsetCandidateFooter(
+      footer_content_rect, horizontal_padding, vertical_padding);
+  if (content.IsRectEmpty()) {
+    return;
   }
-
-  int right_used = 0;
+  const Size logo_size =
+      candidate_window_->footer().logo_visible() && footer_logo_.is_valid()
+          ? footer_logo_display_size_
+          : Size();
+  std::wstring index_guide_string;
+  int index_width = 0;
   if (candidate_window_->footer().index_visible()) {
-    const std::wstring index_guide_string =
+    index_guide_string =
         mozc::win32::Utf8ToWide(GetIndexGuideString(*candidate_window_));
-    const Size index_guide_size = text_renderer_->MeasureString(
-        TextRenderer::FONTSET_FOOTER_INDEX, index_guide_string);
-    const Rect index_rect(footer_content_rect.Right() - index_guide_size.width,
-                          footer_content_rect.Top(), index_guide_size.width,
-                          footer_content_rect.Height());
-    text_renderer_->RenderText(dc, index_guide_string, index_rect,
-                               TextRenderer::FONTSET_FOOTER_INDEX);
-    right_used = index_guide_size.width;
+    index_width = text_renderer_->MeasureString(
+        TextRenderer::FONTSET_FOOTER_INDEX, index_guide_string).width;
   }
-
+  const auto geometry =
+      MakeCandidateFooterGeometry(content, logo_size, index_width);
+  if (!geometry.logo.IsRectEmpty()) {
+    wil::unique_hdc src_dc(::CreateCompatibleDC(dc));
+    if (src_dc.is_valid()) {
+      wil::unique_select_object old_bitmap =
+          wil::SelectObject(src_dc.get(), footer_logo_.get());
+      BITMAP bm = {};
+      if (::GetObject(footer_logo_.get(), sizeof(bm), &bm) != 0) {
+        // AC_SRC_ALPHA requires a premultiplied alpha DIB.
+        const BLENDFUNCTION bf = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        ::AlphaBlend(dc, geometry.logo.Left(), geometry.logo.Top(),
+                     geometry.logo.Width(), geometry.logo.Height(),
+                     src_dc.get(), 0, 0, bm.bmWidth, bm.bmHeight, bf);
+      }
+    }
+  }
+  if (!geometry.index.IsRectEmpty()) {
+    text_renderer_->RenderText(dc, index_guide_string, geometry.index,
+                               TextRenderer::FONTSET_FOOTER_INDEX);
+  }
+  if (geometry.label.IsRectEmpty()) {
+    return;
+  }
   if (candidate_window_->footer().has_label() &&
       ShouldRenderFooterText(candidate_window_->footer().label())) {
-    const Rect label_rect(left_used, footer_content_rect.Top(),
-                          footer_content_rect.Width() - left_used - right_used,
-                          footer_content_rect.Height());
     const std::wstring footer_label =
         mozc::win32::Utf8ToWide(candidate_window_->footer().label());
-    text_renderer_->RenderText(dc, L" " + footer_label + L" ", label_rect,
+    text_renderer_->RenderText(dc, L" " + footer_label + L" ", geometry.label,
                               TextRenderer::FONTSET_FOOTER_LABEL);
   } else if (candidate_window_->footer().has_sub_label() &&
-            ShouldRenderFooterText(candidate_window_->footer().sub_label())) {
+             ShouldRenderFooterText(candidate_window_->footer().sub_label())) {
     const std::wstring footer_sub_label =
         mozc::win32::Utf8ToWide(candidate_window_->footer().sub_label());
-    const Rect label_rect(left_used, footer_content_rect.Top(),
-                          footer_content_rect.Width() - left_used - right_used,
-                          footer_content_rect.Height());
-    const std::wstring text = L" " + footer_sub_label + L" ";
-    text_renderer_->RenderText(dc, text, label_rect,
-                              TextRenderer::FONTSET_FOOTER_SUBLABEL);
+    text_renderer_->RenderText(dc, L" " + footer_sub_label + L" ",
+                               geometry.label,
+                               TextRenderer::FONTSET_FOOTER_SUBLABEL);
   }
 }
 
@@ -1397,6 +1949,82 @@ void CandidateWindow::DrawSelectedRect(HDC dc) {
 
     const auto style = GetCurrentRendererStyle(
         GetRendererStyleType(*candidate_window_));
+
+    if (UsesRefinedChrome(*candidate_window_)) {
+      const auto mode = candidate_appearance::NormalizeSelectionMode(
+          style.candidate_selection_style());
+      const bool vertical = IsVerticalLayout();
+      const Rect body = vertical
+          ? vertical_layout_->GetCandidateSelectionRect(focused_array_index)
+          : GetCandidateRect(focused_array_index);
+      int leading_content_start = body.Top();
+      if (vertical) {
+        // The top marker must not cover a shortcut, candidate or description.
+        int first_text = body.Bottom();
+        for (const Rect rect : {
+                 vertical_layout_->GetShortcutRect(focused_array_index),
+                 vertical_layout_->GetValueRect(focused_array_index),
+                 vertical_layout_->GetDescriptionRect(focused_array_index)}) {
+          if (!rect.IsRectEmpty()) {
+            first_text = std::min(first_text, rect.Top());
+          }
+        }
+        leading_content_start = first_text;
+      } else {
+        leading_content_start =
+            table_layout_->GetColumnRect(COLUMN_ACCENT_GUTTER).Right();
+      }
+      const auto geometry = MakeCandidateSelectionGeometry(
+          body, vertical, leading_content_start,
+          ScaleSelectionMetric(vertical ? 0 : kSelectionHorizontalInset, dpi_),
+          ScaleSelectionMetric(kSelectionVerticalInset, dpi_),
+          ScaleSelectionMetric(kSelectionAccentMargin, dpi_),
+          mode == candidate_appearance::SelectionMode::kAccent
+              ? ScaleSelectionMetric(kSelectionAccentThickness, dpi_) : 0,
+          ScaleSelectionMetric(kSelectionTextGap, dpi_),
+          ScaleSelectionMetric(kSelectionRadius, dpi_));
+      // Stock GDI objects only. Keep the configured selection background;
+      // resolve an accent with sufficient contrast against it.
+      const auto previous_pen = wil::SelectObject(
+          dc, static_cast<HPEN>(::GetStockObject(NULL_PEN)));
+      const auto previous_brush = wil::SelectObject(
+          dc, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+      const COLORREF background = GetSelectedRowBackgroundColor(style);
+      if (mode != candidate_appearance::SelectionMode::kOutline) {
+        FillSelectionShape(dc, geometry.background, geometry.radius, background);
+      }
+      if (mode == candidate_appearance::SelectionMode::kBackground) {
+        return;
+      }
+      const auto packed_rgb = [](COLORREF color) -> uint32_t {
+        return (static_cast<uint32_t>(GetRValue(color)) << 16) |
+               (static_cast<uint32_t>(GetGValue(color)) << 8) |
+               static_cast<uint32_t>(GetBValue(color));
+      };
+      const uint32_t preferred = style.has_candidate_selection_color()
+          ? style.candidate_selection_color()
+          : packed_rgb(GetSelectedRowFrameColor(style));
+      if (mode == candidate_appearance::SelectionMode::kOutline) {
+        const uint32_t color = ResolveSelectionContrastColor(
+            preferred, packed_rgb(background),
+            candidate_appearance::kSelectionOutlineContrast);
+        const auto inner = candidate_appearance::MakeCandidateSelectionInterior(
+            geometry, std::max(1, ScaleSelectionMetric(1, dpi_)));
+        FillSelectionShape(dc, geometry.background, geometry.radius,
+                           RGB((color >> 16) & 0xff, (color >> 8) & 0xff,
+                               color & 0xff));
+        FillSelectionShape(dc, inner.background, inner.radius, background);
+      } else if (!geometry.accent.IsRectEmpty()) {
+        const int accent_radius =
+            std::min(geometry.accent.Width(), geometry.accent.Height()) / 2;
+        const uint32_t accent =
+            ResolveSelectionAccent(preferred, packed_rgb(background));
+        FillSelectionShape(dc, geometry.accent, accent_radius,
+                           RGB((accent >> 16) & 0xff, (accent >> 8) & 0xff,
+                               accent & 0xff));
+      }
+      return;
+    }
 
     CRect selected_rect;
     int radius = 0;
@@ -1437,24 +2065,39 @@ void CandidateWindow::DrawInformationIcon(HDC dc) {
   const double scale_factor = GetDPIScalingFactor(dpi_);
   for (size_t i = 0; i < candidate_window_->candidate_size(); ++i) {
     if (candidate_window_->candidate(i).has_information_id()) {
-      CRect rect = ToCRect(GetCandidateRect(i));
-      if (IsVerticalLayout()) {
-        rect.left += (2.0 * scale_factor);
-        rect.right -= (2.0 * scale_factor);
-        rect.top = rect.bottom - (6.0 * scale_factor);
-        rect.bottom -= (2.0 * scale_factor);
-      } else {
-        rect.left = rect.right - (6.0 * scale_factor);
-        rect.right -= (2.0 * scale_factor);
-        rect.top += (2.0 * scale_factor);
-        rect.bottom -= (2.0 * scale_factor);
-      }
+      const Rect row = GetCandidateRect(i);
       const auto style = GetCurrentRendererStyle(
           GetRendererStyleType(*candidate_window_));
 
-      FillSolidRect(dc, &rect, GetIndicatorColor(style));
-      ::SetDCBrushColor(dc, GetIndicatorColor(style));
-      ::FrameRect(dc, &rect, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+      if (UsesRefinedChrome(*candidate_window_)) {
+        const Rect marker = MakeCandidateInformationMarkerRect(
+            row, IsVerticalLayout(),
+            ScaleSelectionMetric(kInformationMarkerThickness, dpi_),
+            ScaleSelectionMetric(kInformationMarkerTrailingGap, dpi_),
+            ScaleSelectionMetric(kInformationMarkerCrossInset, dpi_));
+        const auto previous_pen = wil::SelectObject(
+            dc, static_cast<HPEN>(::GetStockObject(NULL_PEN)));
+        const auto previous_brush = wil::SelectObject(
+            dc, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+        FillSelectionShape(dc, marker, CandidateScrollbarRadius(marker),
+                           GetIndicatorColor(style));
+      } else {
+        CRect rect = ToCRect(row);
+        if (IsVerticalLayout()) {
+          rect.left += (2.0 * scale_factor);
+          rect.right -= (2.0 * scale_factor);
+          rect.top = rect.bottom - (6.0 * scale_factor);
+          rect.bottom -= (2.0 * scale_factor);
+        } else {
+          rect.left = rect.right - (6.0 * scale_factor);
+          rect.right -= (2.0 * scale_factor);
+          rect.top += (2.0 * scale_factor);
+          rect.bottom -= (2.0 * scale_factor);
+        }
+        FillSolidRect(dc, &rect, GetIndicatorColor(style));
+        ::SetDCBrushColor(dc, GetIndicatorColor(style));
+        ::FrameRect(dc, &rect, static_cast<HBRUSH>(::GetStockObject(DC_BRUSH)));
+      }
     }
   }
 }
@@ -1483,14 +2126,23 @@ void CandidateWindow::DrawFrame(HDC dc) {
   wil::unique_select_object prev_brush =
       wil::SelectObject(dc, static_cast<HBRUSH>(::GetStockObject(HOLLOW_BRUSH)));
 
-  ::SetDCPenColor(dc, GetFrameColor(style));
-  if (radius <= 0) {
-    ::Rectangle(dc, client_crect.left, client_crect.top,
-                client_crect.right, client_crect.bottom);
-  } else {
-    ::RoundRect(dc, client_crect.left, client_crect.top,
-                client_crect.right, client_crect.bottom,
-                radius * 2, radius * 2);
+  ::SetDCPenColor(dc, GetCandidateFrameColor(
+                         style, UsesRefinedChrome(*candidate_window_)));
+  // WM_PRINTCLIENT uses the GDI frame instead of the layered alpha pass.
+  // Keep its stroke width consistent with the ordinary presentation path.
+  const int stroke = std::min(CandidateFrameStroke(*candidate_window_, dpi_),
+                              std::min(client_crect.Width(),
+                                       client_crect.Height()) / 2);
+  for (int i = 0; i < stroke; ++i) {
+    CRect frame = client_crect;
+    frame.DeflateRect(i, i);
+    const int inner_radius = std::max(0, radius - i);
+    if (inner_radius == 0) {
+      ::Rectangle(dc, frame.left, frame.top, frame.right, frame.bottom);
+    } else {
+      ::RoundRect(dc, frame.left, frame.top, frame.right, frame.bottom,
+                  inner_radius * 2, inner_radius * 2);
+    }
   }
 }
 

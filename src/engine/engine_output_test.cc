@@ -31,9 +31,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <iterator>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "absl/strings/string_view.h"
 #include "base/text_normalizer.h"
@@ -97,6 +99,108 @@ TEST(EngineOutputTest, FillPreeditMarksOnlyPendingRomanTail) {
   EXPECT_EQ(preedit.segment(0).value() + preedit.segment(1).value(),
             TextNormalizer::NormalizeText(composer.GetStringForPreedit()));
   EXPECT_EQ(preedit.cursor(), composer.GetCursor());
+}
+
+TEST(EngineOutputTest, CandidateDeletionAnnotationsMatchAction) {
+  Segment segment;
+  segment.set_key("key");
+  CandidateList candidate_list(true);
+  for (const char* value : {"history", "segment history", "dictionary",
+                            "command", "empty key"}) {
+    converter::Candidate* c = segment.push_back_candidate();
+    c->key = "key";
+    c->content_key = c->key;
+    c->value = value;
+    c->content_value = c->value;
+    candidate_list.AddCandidate(segment.candidates_size() - 1, value);
+  }
+  segment.mutable_candidate(0)->attributes =
+      converter::Attribute::USER_HISTORY_PREDICTION;
+  segment.mutable_candidate(1)->attributes =
+      converter::Attribute::USER_SEGMENT_HISTORY_REWRITER;
+  segment.mutable_candidate(3)->attributes =
+      converter::Attribute::COMMAND_CANDIDATE;
+  segment.mutable_candidate(4)->key.clear();
+
+  commands::CandidateList words;
+  output::FillAllCandidateWords(segment, candidate_list, commands::PREDICTION,
+                                &words);
+  ASSERT_EQ(words.candidates_size(), 5);
+  for (int i = 0; i < 5; ++i) {
+    SCOPED_TRACE(i);
+    Candidate candidate;
+    candidate.set_id(i);
+    commands::CandidateWindow_Candidate window_candidate;
+    output::FillCandidate(segment, candidate, &window_candidate);
+    EXPECT_EQ(window_candidate.annotation().deletable(), i < 2);
+    EXPECT_EQ(window_candidate.annotation().suppressible(), i == 2);
+    EXPECT_EQ(words.candidates(i).annotation().deletable(), i < 2);
+    EXPECT_EQ(words.candidates(i).annotation().suppressible(), i == 2);
+  }
+
+  Segment single;
+  converter::Candidate* c = single.push_back_candidate();
+  c->key = "key";
+  c->value = "value";
+  Candidate candidate;
+  candidate.set_id(0);
+  commands::CandidateWindow_Candidate proto;
+  output::FillCandidate(single, candidate, &proto);
+  EXPECT_FALSE(proto.annotation().deletable());
+  EXPECT_FALSE(proto.annotation().suppressible());
+  c->attributes = converter::Attribute::USER_HISTORY_PREDICTION;
+  proto.Clear();
+  output::FillCandidate(single, candidate, &proto);
+  EXPECT_TRUE(proto.annotation().deletable());
+  EXPECT_FALSE(proto.annotation().suppressible());
+}
+
+TEST(EngineOutputTest, CandidateDeletionLastSuggestionAnnotations) {
+  Segment segment;
+  segment.set_key("key");
+  converter::Candidate* c = segment.push_back_candidate();
+  c->key = "key";
+  c->content_key = c->key;
+  c->value = "value";
+  c->content_value = c->value;
+  CandidateList candidate_list(true);
+  candidate_list.AddCandidate(0, c->value);
+  candidate_list.set_focused(true);
+  for (const bool allow_last : {false, true}) {
+    SCOPED_TRACE(allow_last);
+    for (const bool history : {false, true}) {
+      c->attributes = history ? converter::Attribute::USER_HISTORY_PREDICTION
+                              : 0;
+      commands::CandidateWindow window;
+      output::FillCandidateWindow(segment, candidate_list, 0, &window,
+                                  allow_last);
+      commands::CandidateList words;
+      output::FillAllCandidateWords(
+          segment, candidate_list,
+          allow_last ? commands::PREDICTION : commands::CONVERSION, &words,
+          allow_last);
+      ASSERT_EQ(window.candidate_size(), 1);
+      ASSERT_EQ(words.candidates_size(), 1);
+      EXPECT_EQ(window.candidate(0).annotation().deletable(), history);
+      EXPECT_EQ(words.candidates(0).annotation().deletable(), history);
+      EXPECT_EQ(window.candidate(0).annotation().suppressible(),
+                allow_last && !history);
+      EXPECT_EQ(words.candidates(0).annotation().suppressible(),
+                allow_last && !history);
+    }
+  }
+  // The relaxed count rule must not permit a command or an empty key/value.
+  for (int i = 0; i < 3; ++i) {
+    c->attributes = i == 0 ? converter::Attribute::COMMAND_CANDIDATE : 0;
+    c->key = i == 1 ? "" : "key";
+    c->value = i == 2 ? "" : "value";
+    Candidate candidate;
+    candidate.set_id(0);
+    commands::CandidateWindow_Candidate proto;
+    output::FillCandidate(segment, candidate, &proto, true);
+    EXPECT_FALSE(proto.annotation().suppressible());
+    EXPECT_FALSE(proto.annotation().deletable());
+  }
 }
 
 TEST(EngineOutputTest, FillCandidate) {
@@ -518,23 +622,26 @@ TEST(EngineOutputTest, ShouldShowUsages) {
     };
     FillDummySegment(dummy_segments, 30, &segment, &candidate_list);
     candidate_list.AddSubCandidateList()->set_rotate(true);
-    // pages of candidate_list:
-    //  [00-08],[09-17],[18-26],[27-29]+subcandidate
+    // The viewport follows the focus minimally rather than switching pages.
     candidate_list.set_focused(true);
-    ASSERT_TRUE(candidate_list.MoveToId(0));
-    ASSERT_TRUE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(8));
-    ASSERT_TRUE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(9));
-    ASSERT_TRUE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(17));
-    ASSERT_TRUE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(18));
-    ASSERT_FALSE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(26));
-    ASSERT_FALSE(output::ShouldShowUsages(segment, candidate_list));
-    ASSERT_TRUE(candidate_list.MoveToId(27));
-    ASSERT_FALSE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(0));  // [0, 9)
+    EXPECT_TRUE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(8));  // [0, 9)
+    EXPECT_TRUE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(9));  // [1, 10)
+    EXPECT_FALSE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(10));  // [2, 11)
+    EXPECT_TRUE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(17));  // [9, 18)
+    EXPECT_TRUE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(18));  // [10, 19)
+    EXPECT_TRUE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(22));  // [14, 23)
+    EXPECT_FALSE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(26));  // [18, 27)
+    EXPECT_FALSE(output::ShouldShowUsages(segment, candidate_list));
+    ASSERT_TRUE(candidate_list.MoveToId(27));  // [19, 28)
+    EXPECT_FALSE(output::ShouldShowUsages(segment, candidate_list));
   }
 }
 
@@ -577,104 +684,58 @@ TEST(EngineOutputTest, FillUsages) {
   FillDummySegment(dummy_segments, 30, &segment, &candidate_list);
   candidate_list.AddSubCandidateList()->set_rotate(true);
 
-  // pages of candidate_list:
-  //  [00-08],[09-17],[18-26],[27-29]+subcandidate
-
   candidate_list.set_focused(true);
 
-  candidate_list.MoveToId(2);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  // There is no focused usage.
-  EXPECT_FALSE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().information_size(), 2);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).id(), 10);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).title(),
-            dummy_segments[0].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).description(),
-            dummy_segments[0].usage_description);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).id(), 20);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).title(),
-            dummy_segments[4].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).description(),
-            dummy_segments[4].usage_description);
+  // Each group contains the first visible candidate providing the usage,
+  // followed by any other visible candidates sharing its usage ID.
+  const auto check_usages = [&](int focus, size_t begin, size_t end,
+                                int focused_usage,
+                                std::initializer_list<
+                                    std::initializer_list<int>> groups) {
+    SCOPED_TRACE(focus);
+    ASSERT_TRUE(candidate_list.MoveToId(focus));
+    ASSERT_EQ(candidate_list.GetVisibleRange(),
+              (std::pair<size_t, size_t>{begin, end}));
+    candidate_window_proto.Clear();
+    output::FillUsages(segment, candidate_list, &candidate_window_proto);
+    if (groups.size() == 0) {
+      EXPECT_FALSE(candidate_window_proto.has_usages());
+      return;
+    }
+    ASSERT_TRUE(candidate_window_proto.has_usages());
+    const auto& usages = candidate_window_proto.usages();
+    EXPECT_EQ(usages.has_focused_index(), focused_usage >= 0);
+    if (focused_usage >= 0) {
+      EXPECT_EQ(usages.focused_index(), focused_usage);
+    }
+    ASSERT_EQ(usages.information_size(), groups.size());
+    int i = 0;
+    for (const auto& group : groups) {
+      ASSERT_GT(group.size(), 0);
+      const auto& expected = dummy_segments[*group.begin()];
+      const auto& info = usages.information(i++);
+      EXPECT_EQ(info.id(), expected.usage_id);
+      EXPECT_EQ(info.title(), expected.usage_title);
+      EXPECT_EQ(info.description(), expected.usage_description);
+      ASSERT_EQ(info.candidate_id_size(), group.size());
+      int j = 0;
+      for (int id : group) {
+        EXPECT_EQ(info.candidate_id(j++), id);
+      }
+    }
+  };
 
-  candidate_list.MoveToId(12);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  // Focused usage index is 20
-  EXPECT_TRUE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 2);
-  EXPECT_EQ(candidate_window_proto.usages().information_size(), 4);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).id(), 30);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).title(),
-            dummy_segments[10].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).description(),
-            dummy_segments[10].usage_description);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).id(), 40);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).title(),
-            dummy_segments[11].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).description(),
-            dummy_segments[11].usage_description);
-  EXPECT_EQ(candidate_window_proto.usages().information(2).id(), 50);
-  EXPECT_EQ(candidate_window_proto.usages().information(2).title(),
-            dummy_segments[12].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(2).description(),
-            dummy_segments[12].usage_description);
-  EXPECT_EQ(candidate_window_proto.usages().information(3).id(), 60);
-  EXPECT_EQ(candidate_window_proto.usages().information(3).title(),
-            dummy_segments[13].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(3).description(),
-            dummy_segments[13].usage_description);
-
-  candidate_list.MoveToId(19);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  EXPECT_TRUE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 0);
-  // usages(id:100) of "val19" and "val21" are merged
-  EXPECT_EQ(candidate_window_proto.usages().information_size(), 2);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).id(), 100);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).title(),
-            dummy_segments[19].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(0).description(),
-            dummy_segments[19].usage_description);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).id(), 110);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).title(),
-            dummy_segments[20].usage_title);
-  EXPECT_EQ(candidate_window_proto.usages().information(1).description(),
-            dummy_segments[20].usage_description);
-
-  candidate_list.MoveToId(20);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  EXPECT_TRUE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 1);
-
-  // usages(id:100) of "val19" and "val21" are merged
-  candidate_list.MoveToId(21);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  EXPECT_TRUE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 0);
-
-  // usages(id:110) of "val20" and "val22" are merged
-  candidate_list.MoveToId(22);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_TRUE(candidate_window_proto.has_usages());
-  EXPECT_TRUE(candidate_window_proto.usages().has_focused_index());
-  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 1);
-
-  candidate_list.MoveToId(28);
-  candidate_window_proto.Clear();
-  output::FillUsages(segment, candidate_list, &candidate_window_proto);
-  ASSERT_FALSE(candidate_window_proto.has_usages());
+  check_usages(2, 0, 9, -1, {{0}, {4}});
+  check_usages(12, 4, 13, 3, {{4}, {10}, {11}, {12}});
+  check_usages(19, 11, 20, 3, {{11}, {12}, {13}, {19}});
+  check_usages(20, 12, 21, 3, {{12}, {13}, {19}, {20}});
+  check_usages(21, 13, 22, 1, {{13}, {19, 21}, {20}});
+  check_usages(22, 14, 23, 1, {{19, 21}, {20, 22}});
+  check_usages(28, 20, 29, -1, {{20, 22}, {21}});
+  // The current viewport is full, so usage 110 remains visible at focus 28.
+  // A smaller viewport can exclude all candidates with usage data.
+  candidate_list.set_page_size(6);
+  check_usages(28, 23, 29, -1, {});
 }
 
 TEST(EngineOutputTest, FillCandidateWindowRange) {
@@ -707,21 +768,46 @@ TEST(EngineOutputTest, FillCandidateWindowRange) {
   ASSERT_EQ(candidate_window_proto.usages().information(0).id(), 10);
   ASSERT_EQ(candidate_window_proto.usages().information(0).candidate_id(0), 0);
 
-  candidate_list.MoveToId(11);
+  // Crossing the old page boundary moves only one row.
+  ASSERT_TRUE(candidate_list.MoveToId(9));
+  candidate_window_proto.Clear();
+  output::FillCandidateWindow(segment, candidate_list, 0,
+                              &candidate_window_proto);
+  output::FillShortcuts("123456789", &candidate_window_proto);
+  ASSERT_EQ(candidate_window_proto.focused_index(), 9);
+  ASSERT_EQ(candidate_window_proto.size(), 12);
+  ASSERT_EQ(candidate_window_proto.candidate_size(), 9);
+  ASSERT_TRUE(candidate_window_proto.has_usages());
+  ASSERT_EQ(candidate_window_proto.usages().information_size(), 9);
+  for (int i = 0; i < 9; ++i) {
+    const auto& candidate = candidate_window_proto.candidate(i);
+    EXPECT_EQ(candidate.index(), i + 1);
+    EXPECT_EQ(candidate.id(), i + 1);
+    EXPECT_EQ(candidate.information_id(), i + 11);
+    EXPECT_EQ(candidate.annotation().shortcut(), std::to_string(i + 1));
+    EXPECT_EQ(candidate_window_proto.usages().information(i).id(), i + 11);
+    EXPECT_EQ(candidate_window_proto.usages().information(i).candidate_id(0),
+              i + 1);
+  }
+  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 8);
+
+  // The last viewport is full rather than shrinking to a three-row page.
+  ASSERT_TRUE(candidate_list.MoveToId(11));
   candidate_window_proto.Clear();
   output::FillCandidateWindow(segment, candidate_list, 0,
                               &candidate_window_proto);
   ASSERT_EQ(candidate_window_proto.focused_index(), 11);
   ASSERT_EQ(candidate_window_proto.size(), 12);
-  ASSERT_EQ(candidate_window_proto.candidate_size(), 3);
-  ASSERT_EQ(candidate_window_proto.candidate(0).index(), 9);
-  ASSERT_EQ(candidate_window_proto.candidate(0).id(), 9);
-  ASSERT_EQ(candidate_window_proto.candidate(0).information_id(), 19);
+  ASSERT_EQ(candidate_window_proto.candidate_size(), 9);
+  ASSERT_EQ(candidate_window_proto.candidate(0).index(), 3);
+  ASSERT_EQ(candidate_window_proto.candidate(0).id(), 3);
+  ASSERT_EQ(candidate_window_proto.candidate(0).information_id(), 13);
   ASSERT_TRUE(candidate_window_proto.has_usages());
   ASSERT_EQ(candidate_window_proto.usages().information_size(),
             candidate_window_proto.candidate_size());
-  ASSERT_EQ(candidate_window_proto.usages().information(0).id(), 19);
-  ASSERT_EQ(candidate_window_proto.usages().information(0).candidate_id(0), 9);
+  ASSERT_EQ(candidate_window_proto.usages().information(0).id(), 13);
+  ASSERT_EQ(candidate_window_proto.usages().information(0).candidate_id(0), 3);
+  EXPECT_EQ(candidate_window_proto.usages().focused_index(), 8);
 }
 
 TEST(EngineOutputTest, FillShortcuts) {

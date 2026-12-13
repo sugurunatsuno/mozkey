@@ -38,7 +38,10 @@ BackendRegistry& Registry() {
 
 int32_t ShouldStop(void* stop_context) {
   const ZenzClient* client = static_cast<const ZenzClient*>(stop_context);
-  return (client != nullptr && client->IsStopRequested()) ? 1 : 0;
+  return (client != nullptr &&
+          (client->IsStopRequested() || client->IsCancelRequested()))
+             ? 1
+             : 0;
 }
 
 }  // namespace
@@ -62,7 +65,7 @@ ZenzLiveResponse ZenzInProcessClient::Convert(const ZenzLiveRequest& request) {
     response.debug = "prompt_too_large";
     return response;
   }
-  if (IsStopRequested()) {
+  if (IsStopRequested() || IsCancelRequested()) {
     response.debug = "inprocess_stopped";
     return response;
   }

@@ -33,10 +33,17 @@
 #define MOZC_GUI_CONFIG_DIALOG_CONFIG_DIALOG_H_
 
 #include <QObject>
+#include <QByteArray>
 #include <QTimer>
+
+class QCheckBox;
+class QLabel;
+#include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
+#include <vector>
 #include <cstdint>
 
 #include "client/client_interface.h"
@@ -69,8 +76,10 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   virtual void ClearUnusedUserPrediction();
   virtual void EditZenzFeedback();
   virtual void EditUserDictionary();
+  virtual void InspectDictionaryCosts();
   virtual void EditKeymap();
   virtual void EditRomanTable();
+  virtual void EditEnglishInputExceptions();
   virtual void ResetToDefaults();
   virtual void SelectInputModeSetting(int index);
   virtual void SelectLiveConversionSetting(int state);
@@ -100,7 +109,8 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
 
  private:
   bool GetConfig(config::Config *config);
-  bool SetConfig(const config::Config &config);
+  commands::Output::ConfigUpdateResult SetConfig(
+      const config::Config& config, config::Config* committed);
   void ConvertToProto(config::Config *config) const;
   void InitializeRendererAppearanceControls();
   void UpdateConversionStatusPreview();
@@ -114,12 +124,32 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   void RecordCurrentStateAsApplied();
   bool IsModified() const;
 
+#if defined(_WIN32) || defined(__APPLE__)
+  std::function<void()> typing_sound_reset_;
+  std::function<bool()> typing_sound_modified_;
+  std::function<bool()> typing_sound_apply_;
+  std::function<void()> typing_sound_discard_;
+#endif  // _WIN32 || __APPLE__
   QWidget* conversion_status_preview_ = nullptr;
+  // The settings-only controls are added to the existing Dictionary tab.
+  QCheckBox* external_dictionary_enabled_ = nullptr;
+  QLabel* external_dictionary_summary_ = nullptr;
+  std::vector<config::Config::ExternalDictionarySourceOptions>
+      external_dictionary_sources_;
   std::unique_ptr<client::ClientInterface> client_;
   std::string custom_keymap_table_;
   std::string custom_roman_table_;
-  // base_config_ keeps the original config imported from the file including
-  // unconfigurable options with the GUI (e.g. composing_timeout_threshold_msec)
+  std::vector<config::Config::EnglishInputException> english_input_exceptions_;
+  std::string roman_table_preset_id_;
+  void RefreshLogicalLayoutUi();
+  void SelectLogicalLayoutPreset(int index);
+  void EditLogicalLayout();
+  void RefreshRomanPresetUi();
+  void SelectRomanPreset(int index);
+  // Only populated by a successful GET_CONFIG or conditional save response.
+  // Never modified by editors, defaults, or UI conversion.
+  std::optional<config::Config> server_config_snapshot_;
+  // Editable base, including fields not represented by GUI controls.
   config::Config base_config_;
   config::Config last_applied_config_;
   bool initial_ime_hot_key_disabled_;
@@ -128,6 +158,8 @@ class ConfigDialog : public QDialog, private Ui::ConfigDialog {
   int initial_preedit_method_;
   bool initial_use_keyboard_to_change_preedit_method_;
   bool initial_use_mode_indicator_;
+  bool initial_use_mode_indicator_on_focus_ = true;
+  QCheckBox* use_mode_indicator_on_focus_ = nullptr;
   int initial_windows_ime_icon_style_;
 
   bool initial_use_custom_preedit_text_color_;

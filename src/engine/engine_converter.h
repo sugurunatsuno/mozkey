@@ -239,8 +239,14 @@ class EngineConverter : public EngineConverterInterface {
                      const std::vector<std::string>& segment_keys) override;
   bool GetConversionSegmentKeys(
       std::vector<std::string>* segment_keys) const override;
+  bool CanPinCandidate(int candidate_id, absl::string_view reading,
+                       absl::string_view value) const override;
+  bool PromotePinnedCandidate(int candidate_id, absl::string_view reading,
+                              absl::string_view value) override;
   bool GetSelectedProperNounSpans(
       std::vector<converter::ProperNounSpan>* spans) const override;
+  bool GetSelectedUserDictionarySpans(
+      std::vector<converter::UserDictionarySpan>* spans) const override;
 
   // Commits the specified number of characters at the head of the preedit
   // string represented by Composer.
@@ -253,6 +259,9 @@ class EngineConverter : public EngineConverterInterface {
 
   // Reverts the last "Commit" operation
   void Revert() override;
+
+  // Keeps the learned result while freeing the previous commit's undo state.
+  void ConfirmLastCommitLearning() override;
 
   // Delete candidate from user input history.
   // Try to delete the current selected candidate if |id| is not specified.
@@ -285,7 +294,8 @@ class EngineConverter : public EngineConverterInterface {
   void CandidateMoveToPageIndex(size_t index) override;
   // Moves the focus to the candidate represented by the shortcut.  If
   // the shortcut is not bound with any candidate, false is returned.
-  bool CandidateMoveToShortcut(char shortcut) override;
+  bool CandidateMoveToShortcut(char shortcut,
+                               size_t app_owned_page_size = 0) override;
 
   // Operation for the candidate list.
   void SetCandidateListVisible(bool visible) override;
@@ -425,6 +435,12 @@ class EngineConverter : public EngineConverterInterface {
   // Fills protocol buffers with all flatten candidate words.
   void FillAllCandidateWords(commands::CandidateList* candidates) const;
   void FillIncognitoCandidateWords(commands::CandidateList* candidates) const;
+
+  // Use the active engine state, not the request or session state: a focused
+  // suggestion is PREDICTION even when the session itself is CONVERSION.
+  bool AllowsLastCandidateSuppression() const {
+    return CheckState(SUGGESTION | PREDICTION);
+  }
 
   bool IsEmptySegment(const Segment& segment) const;
 
